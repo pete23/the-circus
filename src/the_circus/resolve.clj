@@ -15,6 +15,10 @@
       (namespace k) (str (snake (namespace k)) "$" (snake (name k)))
       :else (snake (name k)))))
 
+(def reserved-segments
+  "Path segments under `/e/{type}/` that are routes, so may not be path key values."
+  #{"history" "non-conforming"})
+
 (defn- valid-time-clause
   [valid-at]
   (if valid-at " FOR VALID_TIME AS OF ?" ""))

@@ -165,10 +165,97 @@
       (json-response 200 (render found))
       (throw (ex-info (str "no " type-name " " segment) {:type ::resolve/not-found})))))
 
+(defn- long-param
+  [request k]
+  (when-let [v (get (query-params request) k)]
+    (or (parse-long v) (throw (ex-info (str (name k) " must be a number") {:type ::bad-request})))))
+
 (defn- history
-  [{:keys [node registry]} type-name segment]
+  [{:keys [node registry]} request type-name segment]
   (let [c (compiled registry type-name)]
-    (json-response 200 (feed/entity-history node c (resolve/id node c segment {})))))
+    (json-response 200 (feed/entity-history node c (resolve/id node c segment {})
+                                            {:after (long-param request :after)}))))
+
+(defn- csv-set [v] (when v (set (str/split v #","))))
+
+(defn- feed-filters
+  "Filters from query parameters. With `machine`, `transition` names transitions of that
+  machine wherever it is attached; without, it is `field/transition`."
+  [registry params]
+  (let [machine (:machine params)]
+    (cond-> {:ops (csv-set (:op params))}
+      (not machine) (assoc :transitions (csv-set (:transition params)))
+      machine (assoc :transition-names (csv-set (:transition params))
+                     :fields-by-type (into {} (for [c (registry/compiled-types registry)]
+                                                [(:name c) (set (for [[f a] (get-in c [:definition :machines])
+                                                                      :when (= machine (:use a))]
+                                                                  (name f)))]))))))
+
+(defn- feed-page
+  "The next page of changes after `after` for `types`, filtered. `{:changes :next}`."
+  [{:keys [node registry]} types params after]
+  (let [{:keys [changes next]} (feed/changes node types {:after after})
+        filters (feed-filters registry params)]
+    {:changes (filterv #(feed/matches? filters %) changes)
+     :next (or next after)}))
+
+(def ^:private keepalive-ms 15000)
+
+(defn- event-stream
+  "SSE: the same feed query, held open (ADR 0015). Resumes from `Last-Event-ID`."
+  [{:keys [writer] :as deps} request types]
+  (let [params (query-params request)
+        start (or (some-> (get-in request [:headers "last-event-id"]) parse-long)
+                  (long-param request :after))]
+    (http-kit/as-channel
+     request
+     {:on-open
+      (fn [ch]
+        (http-kit/send! ch {:status 200 :headers {"content-type" "text/event-stream"
+                                                  "cache-control" "no-cache"}} false)
+        (Thread/startVirtualThread
+         (fn []
+           (loop [cursor start]
+             (when (http-kit/open? ch)
+               (let [seen (writer/commit-count writer)
+                     {:keys [changes next]} (feed-page deps types params cursor)]
+                 (doseq [c changes]
+                   (http-kit/send! ch (str "id: " (:tx-id c) "\nevent: change\ndata: "
+                                           (json/write-value-as-string c mapper) "\n\n")
+                                   false))
+                 (when (= next cursor)
+                   (when-not (writer/await-commit writer seen keepalive-ms)
+                     (http-kit/send! ch ": keepalive\n\n" false)))
+                 (recur next)))))))})))
+
+(defn- feed
+  "GET on a type or global history: a page of changes as JSON, the cursor in
+  `Circus-Next`; `?wait=` seconds long-polls for the first change; `Accept:
+  text/event-stream` streams."
+  [{:keys [writer] :as deps} request types]
+  (if (some-> (get-in request [:headers "accept"]) (str/includes? "text/event-stream"))
+    (event-stream deps request types)
+    (let [params (query-params request)
+          after (long-param request :after)
+          wait (some-> (long-param request :wait) (min 60))
+          seen (writer/commit-count writer)
+          page (feed-page deps types params after)
+          {:keys [changes next]} (if (and wait (empty? (:changes page)) (= after (:next page))
+                                          (writer/await-commit writer seen (* 1000 wait)))
+                                   (feed-page deps types params after)
+                                   page)]
+      (assoc-in (json-response 200 changes) [:headers "circus-next"] (some-> next str)))))
+
+(defn- type-feed
+  [{:keys [registry] :as deps} request type-name]
+  (feed deps request [(compiled registry type-name)]))
+
+(defn- global-feed
+  [{:keys [registry] :as deps} request]
+  (let [names (csv-set (:type (query-params request)))]
+    (feed deps request (if names
+                         (map #(compiled registry %) names)
+                         (registry/compiled-types registry)))))
 
 (defn- transition-route
   [deps type-name segment {:keys [field transition]} request]
@@ -189,7 +276,7 @@
                                    ;; A merge patch of the definition (ADR 0005).
                                    :patch #(write deps % :update type-name
                                                   :id (get-in % [p :name]) :body {:definition (body %)})}]
-           [(str prefix "/:name/history") {:get #(history deps type-name (get-in % [p :name]))}]
+           [(str prefix "/:name/history") {:get #(history deps % type-name (get-in % [p :name]))}]
            ;; A dry run unless the body carries the token the dry run returned (ADR 0005).
            [(str prefix "/:name/breaking-changes")
             {:post #(write deps % :break type-name :id (get-in % [p :name]))}]
@@ -201,10 +288,12 @@
      [["/batch" {:post #(batch deps %)}]
       ["/e/:type" {:get #(list-entities deps % (get-in % [p :type]))
                    :post #(write deps % :create (get-in % [p :type]))}]
+      ["/history" {:get #(global-feed deps %)}]
+      ["/e/:type/history" {:get #(type-feed deps % (get-in % [p :type]))}]
       ["/e/:type/non-conforming" {:get #(non-conforming deps (get-in % [p :type]))}]
       ["/e/:type/:id" {:get #(read-entity deps % (get-in % [p :type]) (get-in % [p :id]))
                        :patch #(write deps % :update (get-in % [p :type]) :id (get-in % [p :id]))}]
-      ["/e/:type/:id/history" {:get #(history deps (get-in % [p :type]) (get-in % [p :id]))}]
+      ["/e/:type/:id/history" {:get #(history deps % (get-in % [p :type]) (get-in % [p :id]))}]
       ["/e/:type/:id/repair" {:post #(write deps % :repair (get-in % [p :type]) :id (get-in % [p :id]))}]
       ["/e/:type/:id/t/:field/:transition"
        {:post #(transition-route deps (get-in % [p :type]) (get-in % [p :id]) (p %) %)}]])))

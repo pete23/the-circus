@@ -128,7 +128,9 @@
   (when-let [path-key (:path-key definition)]
     (when (some-> (get doc path-key) str parse-uuid)
       (fail ::ops/invalid (str (name path-key) " is the path key, so it may not look like a UUID")
-            {:field path-key})))
+            {:field path-key}))
+    (when (contains? resolve/reserved-segments (get doc path-key))
+      (fail ::ops/invalid (str "\"" (get doc path-key) "\" is a reserved path segment") {:field path-key})))
   (doseq [ks (:unique definition)
           :let [values (map doc ks)]
           :when (every? some? values)]
@@ -365,7 +367,7 @@
       (apply-entity-op! ctx compiled id current request breaking?))))
 
 (defn- write-locked
-  [{:keys [node registry]} {:keys [ops dry-run? provenance breaking?]}]
+  [{:keys [node registry commits]} {:keys [ops dry-run? provenance breaking?]}]
   (let [ctx {:node node
              ;; A private copy: definitions staged by this batch are visible to its later
              ;; operations, and to nothing else until commit.
@@ -387,6 +389,8 @@
                       (first %))
                     order)
           (registry/reload! registry node))
+        ;; Wake readers waiting on the feed. The signal carries nothing (ADR 0015).
+        (swap! commits inc)
         (mapv #(assoc % :tx-id (:tx-id tx)) results)))))
 
 (defn write-batch!
@@ -406,6 +410,22 @@
   [writer request]
   (first (write-batch! writer (assoc (select-keys request [:dry-run? :provenance :breaking?])
                                      :ops [(dissoc request :dry-run? :provenance :breaking?)]))))
+
+(defn commit-count
+  "A number that changes after every commit."
+  [{:keys [commits]}]
+  @commits)
+
+(defn await-commit
+  "Blocks until a commit after `seen` (a `commit-count`), or `timeout-ms`. Returns true
+  if there was one. Readers then look again; they would be correct polling without it."
+  [{:keys [commits]} seen timeout-ms]
+  (let [signal (promise)
+        k (Object.)]
+    (add-watch commits k (fn [_ _ _ _] (deliver signal true)))
+    (try
+      (or (not= seen @commits) (deref signal timeout-ms false))
+      (finally (remove-watch commits k)))))
 
 (defn- bootstrap!
   "Writes the built-in definitions as rows of their own types, once. They go through the
@@ -431,4 +451,4 @@
 
 (defmethod ig/init-key ::writer [_ {:keys [node registry]}]
   (bootstrap! node registry)
-  {:node node :registry registry :lock (Object.)})
+  {:node node :registry registry :lock (Object.) :commits (atom 0)})

@@ -12,6 +12,14 @@ Apps above us need to know what changed: live UIs, reactive business logic, sync
 - After a commit the writer signals waiting readers to look again. The signal carries nothing, and the writer never waits on readers.
 - Webhooks are deferred. If a consumer must be pushed to, a dispatcher is one more reader of the feed with its own cursor.
 
+As built (2026-12-12):
+- Every scope returns the same change records: type, id, tx-id, valid period, op, transition, entity, provenance.
+- Type and global feeds page by whole transactions (100 per page). The cursor for the next page is in the `Circus-Next` header, and advances even when filters leave a page empty, so an empty body does not mean "caught up" unless the cursor stopped moving.
+- Filters: `type` (global), `op`, `transition` (`field/name`), and `machine` with bare `transition` names, which follows a machine across every type attaching it.
+- Long-poll: `?wait=N` (at most 60 seconds). SSE: `Accept: text/event-stream`, each change an event whose `id` is its transaction ID; `Last-Event-ID` resumes. Each stream runs on a virtual thread.
+- The writer's signal is a counter bumped after each commit; readers wait on it with a timeout and then query again.
+- `history` and `non-conforming` are reserved: they may not be path key values.
+
 ## Consequences
 - Durability, ordering, replay and restart come from XTDB; there is no second record to drift.
 - We hold no subscriber state.

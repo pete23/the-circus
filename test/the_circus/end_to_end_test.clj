@@ -7,7 +7,8 @@
             [the-circus.system :as system])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
-           [java.time Instant]))
+           [java.time Instant]
+           [java.util.concurrent TimeUnit]))
 
 (def ^:private ^:dynamic *base* nil)
 
@@ -21,6 +22,14 @@
         (finally (system/stop sys))))))
 
 (def ^:private client (HttpClient/newHttpClient))
+
+(defn- call-raw
+  "Makes a request; returns the `HttpResponse` with a string body."
+  [method path & {:keys [headers]}]
+  (let [builder (-> (HttpRequest/newBuilder (URI. (str *base* path)))
+                    (.method method (HttpRequest$BodyPublishers/noBody)))]
+    (doseq [[k v] headers] (.header builder k v))
+    (.send client (.build builder) (HttpResponse$BodyHandlers/ofString))))
 
 (defn- call
   "Makes a request; returns `{:status :body}` with the body parsed."
@@ -270,3 +279,67 @@
       (is (= 200 status))
       (is (:dry-run body))
       (is (not-any? #(= "ghost" (:title %)) (:body (call "GET" "/e/team")))))))
+
+(deftest history-feed
+  (is (= 201 (:status (call "POST" "/m" :body {:name "ticket"
+                                               :attributes {:code {:type "string" :required true}}
+                                               :unique [["code"]]
+                                               :path-key "code"
+                                               :machines {:status {:inline true :initial "new"
+                                                                   :states ["new" "done"]
+                                                                   :transitions {:finish {:from ["new"]
+                                                                                          :to "done"}}}}}))))
+  (testing "a path key may not be a route segment"
+    (is (= 422 (:status (call "POST" "/e/ticket" :body {:code "history"})))))
+  (call "POST" "/e/ticket" :body {:code "t-1"})
+  (call "POST" "/e/ticket" :body {:code "t-2"})
+  (let [first-page (call-raw "GET" "/e/ticket/history")
+        cursor (some-> (.firstValue (.headers first-page) "circus-next") (.orElse nil))
+        changes (json/read-value (.body first-page) json/keyword-keys-object-mapper)]
+    (testing "a type's feed: every change, oldest first, with a cursor (ADR 0015)"
+      (is (= [["create" "t-1"] ["create" "t-2"]] (map (juxt :op (comp :code :entity)) changes)))
+      (is (every? #(= "ticket" (:type %)) changes))
+      (is cursor))
+
+    (testing "after the cursor: only what is new"
+      (is (= [] (:body (call "GET" (str "/e/ticket/history?after=" cursor)))))
+      (call "POST" "/e/ticket/t-1/t/status/finish")
+      (is (= ["status/finish"]
+             (map :transition (:body (call "GET" (str "/e/ticket/history?after=" cursor))))))
+      (is (= ["status/finish"]
+             (map :transition (:body (call "GET" (str "/history?transition=status/finish&after=" cursor)))))
+          "the global feed, filtered"))
+
+    (testing "definition changes are in the global feed too: they are entities (ADR 0021)"
+      (is (some #(= "ticket" (get-in % [:entity :name])) (:body (call "GET" "/history?type=entity")))))
+
+    (testing "long-poll returns as soon as something commits"
+      (let [now (some-> (.firstValue (.headers (call-raw "GET" (str "/history?after=" cursor))) "circus-next")
+                        (.orElse nil))
+            started (System/nanoTime)
+            waiting (future (call "GET" (str "/e/ticket/history?wait=20&after=" now)))]
+        (Thread/sleep 300)
+        (call "POST" "/e/ticket" :body {:code "t-3"})
+        (is (= ["t-3"] (map (comp :code :entity) (:body (deref waiting 10000 nil)))))
+        (is (< (/ (- (System/nanoTime) started) 1e9) 10))))
+
+    (testing "SSE: the same feed, held open"
+      (let [now (some-> (.firstValue (.headers (call-raw "GET" "/history?after=0")) "circus-next")
+                        (.orElse nil))
+            lines (java.util.concurrent.LinkedBlockingQueue.)
+            request (-> (HttpRequest/newBuilder (URI. (str *base* "/e/ticket/history?after=" now)))
+                        (.header "accept" "text/event-stream")
+                        (.build))
+            response (.sendAsync client request (HttpResponse$BodyHandlers/ofLines))]
+        (future (.forEach ^java.util.stream.Stream (.body ^java.net.http.HttpResponse @response)
+                          (reify java.util.function.Consumer (accept [_ line] (.put lines line)))))
+        (Thread/sleep 300)
+        (call "POST" "/e/ticket" :body {:code "t-4"})
+        (let [data (loop [n 0]
+                     (let [line (.poll lines 10 TimeUnit/SECONDS)]
+                       (cond
+                         (nil? line) nil
+                         (.startsWith ^String line "data: ") (subs line 6)
+                         (< n 20) (recur (inc n)))))]
+          (is (= "t-4" (get-in (json/read-value data json/keyword-keys-object-mapper) [:entity :code]))))
+        (.cancel response true)))))
