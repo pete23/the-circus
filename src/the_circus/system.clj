@@ -7,7 +7,7 @@
 (def ^:private component-namespaces
   "Every namespace that defines an Integrant component. Loaded before init so their
   `init-key` methods exist."
-  '[the-circus.xtdb])
+  '[the-circus.xtdb the-circus.registry the-circus.writer the-circus.http])
 
 (defn config
   "Returns the system configuration from `resources/system.edn`, with `overrides`

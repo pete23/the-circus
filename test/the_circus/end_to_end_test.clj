@@ -1,0 +1,150 @@
+(ns the-circus.end-to-end-test
+  "One entity type and one state machine, through the real HTTP API, on an in-memory
+  XTDB. Each step names the decision it exercises."
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [jsonista.core :as json]
+            [the-circus.http :as http]
+            [the-circus.system :as system])
+  (:import [java.net URI]
+           [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+           [java.time Instant]))
+
+(def ^:private ^:dynamic *base* nil)
+
+(use-fixtures :once
+  (fn [run]
+    (let [sys (system/start (system/config {:the-circus.xtdb/node {:dir nil}
+                                            :the-circus.http/server {:port 0}}))]
+      (try
+        (binding [*base* (str "http://localhost:" (http/port (:the-circus.http/server sys)))]
+          (run))
+        (finally (system/stop sys))))))
+
+(def ^:private client (HttpClient/newHttpClient))
+
+(defn- call
+  "Makes a request; returns `{:status :body}` with the body parsed."
+  [method path & {:keys [body headers]}]
+  (let [publisher (if body
+                    (HttpRequest$BodyPublishers/ofString
+                     (if (string? body) body (json/write-value-as-string body)))
+                    (HttpRequest$BodyPublishers/noBody))
+        builder (-> (HttpRequest/newBuilder (URI. (str *base* path)))
+                    (.method method publisher)
+                    (.header "content-type" "application/json"))
+        _ (doseq [[k v] headers] (.header builder k v))
+        response (.send client (.build builder) (HttpResponse$BodyHandlers/ofString))]
+    {:status (.statusCode response)
+     :body (json/read-value (.body response) json/keyword-keys-object-mapper)}))
+
+(def ^:private email-confirmation
+  {:name "email-confirmation"
+   :attributes {:address {:type "string" :required true :sensitive true}
+                :confirmed-at {:type "instant"}}
+   :initial "unconfirmed"
+   :states ["unconfirmed" "confirmed"]
+   :terminal ["confirmed"]
+   :transitions {:confirm {:from ["unconfirmed"] :to "confirmed" :sets {:confirmed-at {:required true}}}}})
+
+(def ^:private candidate
+  {:name "candidate"
+   :attributes {:handle {:type "string" :required true}}
+   :unique [["handle"]]
+   :path-key "handle"
+   :machines {:email {:use "email-confirmation"}}})
+
+(deftest one-type-one-machine
+  (testing "the built-in types are entities, readable like any other (ADR 0021)"
+    (is (= #{"entity" "machine"} (set (map :name (:body (call "GET" "/m"))))))
+    (is (= "name" (get-in (call "GET" "/m/entity") [:body :definition :path-key]))))
+
+  (testing "a named machine and a type that attaches it (ADR 0025)"
+    (is (= 201 (:status (call "POST" "/s" :body email-confirmation))))
+    (is (= 201 (:status (call "POST" "/m" :body candidate))))
+    (is (= 409 (:status (call "POST" "/m" :body candidate))) "type names are unique"))
+
+  (testing "a definition that breaks integrity rules is refused (ADR 0003)"
+    (let [{:keys [status body]} (call "POST" "/m" :body (assoc candidate :name "other" :path-key "nope"))]
+      (is (= 422 status))
+      (is (seq (:problems body))))
+    (is (= 422 (:status (call "POST" "/m" :body (assoc-in candidate [:attributes :circus] {:type "string"}))))
+        "circus is a reserved field name: the system columns live there (ADR 0024)"))
+
+  (let [{:keys [status body]} (call "POST" "/e/candidate"
+                                    :body {:handle "jane" :email {:address "jane@example.com"}}
+                                    :headers {"circus-actor" "agent-7"})
+        id (:id body)]
+    (testing "create: we mint a UUIDv7 and the machine starts in its initial state (ADR 0013, 0025)"
+      (is (= 201 status))
+      (is (= \7 (nth id 14)))
+      (is (= "unconfirmed" (get-in body [:email :state]))))
+
+    (testing "uniqueness at any instant of valid time (ADR 0013)"
+      (is (= 409 (:status (call "POST" "/e/candidate" :body {:handle "jane" :email {:address "x@y.z"}})))))
+
+    (testing "a path key may not look like a UUID (ADR 0022)"
+      (is (= 422 (:status (call "POST" "/e/candidate" :body {:handle (str (random-uuid))
+                                                             :email {:address "x@y.z"}})))))
+
+    (testing "addressable by UUID or by path key (ADR 0022)"
+      (is (= id (get-in (call "GET" (str "/e/candidate/" id)) [:body :id])))
+      (is (= id (get-in (call "GET" "/e/candidate/jane") [:body :id]))))
+
+    (testing "a state is not settable on create, and not patchable (ADR 0004)"
+      (is (= 422 (:status (call "POST" "/e/candidate" :body {:handle "bob"
+                                                             :email {:address "b@x.z" :state "confirmed"}}))))
+      (is (= 422 (:status (call "PATCH" "/e/candidate/jane" :body {:email {:state "confirmed"}})))))
+
+    (testing "a transition must set what it declares as required (ADR 0024)"
+      (is (= 422 (:status (call "POST" "/e/candidate/jane/t/email/confirm" :body {})))))
+
+    (testing "dry run validates and writes nothing"
+      (let [{:keys [status body]} (call "POST" "/e/candidate/jane/t/email/confirm?dry-run=true"
+                                        :body {:confirmed-at "2026-12-12T10:00:00Z"})]
+        (is (= 200 status))
+        (is (:dry-run body)))
+      (is (= "unconfirmed" (get-in (call "GET" "/e/candidate/jane") [:body :email :state]))))
+
+    (testing "transitions are addressed by field and name (ADR 0023)"
+      (let [{:keys [status body]} (call "POST" "/e/candidate/jane/t/email/confirm"
+                                        :body {:confirmed-at "2026-12-12T10:00:00Z"}
+                                        :headers {"circus-actor" "agent-7"})]
+        (is (= 200 status))
+        (is (= "confirmed" (get-in body [:email :state])))
+        (is (= "2026-12-12T10:00:00Z" (get-in body [:email :confirmed-at]))))
+      (is (= 409 (:status (call "POST" "/e/candidate/jane/t/email/confirm"
+                                :body {:confirmed-at "2026-12-12T11:00:00Z"})))
+          "nothing leaves a terminal state"))
+
+    (let [before-rename (str (Instant/now))]
+      (testing "a path key resolves as of a point in valid time (ADR 0022)"
+        (is (= 200 (:status (call "PATCH" "/e/candidate/jane" :body {:handle "jane-doe"}))))
+        (is (= 404 (:status (call "GET" "/e/candidate/jane"))))
+        (is (= id (get-in (call "GET" "/e/candidate/jane-doe") [:body :id])))
+        (is (= "jane" (get-in (call "GET" (str "/e/candidate/jane?valid-at=" before-rename))
+                              [:body :handle])))))
+
+    (testing "history is read from the transaction history, with provenance (ADR 0015, 0024)"
+      (let [{:keys [body]} (call "GET" "/e/candidate/jane-doe/history")]
+        (is (= ["create" "transition" "update"] (map :op body)))
+        (is (= [nil "email/confirm" nil] (map :transition body)))
+        (is (= ["agent-7" "agent-7" "anonymous"] (map (comp :actor :provenance) body)))
+        (is (every? :tx-id body)))))
+
+  (testing "retiring is a breaking change, and freezes the type (ADR 0018)"
+    (is (= 428 (:status (call "POST" "/m/candidate/t/status/retire"))))
+    (is (= 200 (:status (call "POST" "/m/candidate/t/status/retire"
+                              :headers {"circus-breaking" "acknowledged" "circus-reason" "demo"}))))
+    (is (= 409 (:status (call "POST" "/e/candidate" :body {:handle "bob" :email {:address "b@x.z"}}))))
+    (is (= 200 (:status (call "GET" "/e/candidate/jane-doe"))) "a frozen type is still readable")
+    (is (= 200 (:status (call "POST" "/m/candidate/t/status/revive"))))
+    (is (= 201 (:status (call "POST" "/e/candidate" :body {:handle "bob" :email {:address "b@x.z"}})))))
+
+  (testing "the type's own history shows its retirement, with the reason as provenance"
+    (let [{:keys [body]} (call "GET" "/m/candidate/history")]
+      (is (= [nil "status/retire" "status/revive"] (map :transition body)))
+      (is (= "demo" (get-in (second body) [:provenance :reason])))))
+
+  (testing "errors are problem+json"
+    (is (= 404 (:status (call "GET" "/e/nothing"))))
+    (is (= 400 (:status (call "POST" "/e/candidate" :body "not json"))))))

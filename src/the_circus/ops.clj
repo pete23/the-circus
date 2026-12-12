@@ -1,0 +1,117 @@
+(ns the-circus.ops
+  "Operations as pure functions: given a compiled type, the current entity (nested form)
+  and a request body, produce the next entity or throw. Also the mapping between the
+  nested form the API speaks and the flat rows XTDB stores."
+  (:require [the-circus.compile :as compile])
+  (:import [java.time ZonedDateTime]))
+
+(def system-namespace
+  "Keyword namespace of the system columns on every version (ADR 0024). XTDB reserves
+  a leading underscore, so these are `:circus/op` and `:circus/transition`, and no field
+  may be called `circus`."
+  "circus")
+
+(defn- invalid
+  [message data]
+  (throw (ex-info message (assoc data :type ::invalid))))
+
+(defn- validated
+  [compiled doc]
+  (let [doc (compile/decode compiled doc)]
+    (when-let [problems (compile/problems compiled doc)]
+      (invalid "the entity would not be valid" {:problems problems}))
+    doc))
+
+(defn- with-defaults
+  [attributes body]
+  (reduce-kv (fn [doc k {:keys [default] :as attr}]
+               (if (and (contains? attr :default) (not (contains? doc k)))
+                 (assoc doc k default)
+                 doc))
+             body
+             attributes))
+
+(defn create
+  "Returns the nested-form entity created from `body`. Each machine instance starts in
+  its initial state; the body may supply a machine's attributes but never its state.
+  Throws `::invalid`."
+  [{:keys [definition machines] :as compiled} body]
+  (doseq [[field instance] (select-keys body (keys machines))
+          :when (contains? instance :state)]
+    (invalid "a machine's state is set by its transitions, not on create" {:field field}))
+  (validated compiled
+             (reduce-kv (fn [doc field machine]
+                          (assoc doc field (-> (with-defaults (:attributes machine) (get body field {}))
+                                               (assoc :state (:initial machine)))))
+                        (with-defaults (:attributes definition) body)
+                        machines)))
+
+(defn update-entity
+  "Returns `current` with `body` merged over it. A `nil` value removes an attribute.
+  Machine instances cannot be changed this way (ADR 0004). Throws `::invalid`."
+  [{:keys [machines] :as compiled} current body]
+  (when-let [fields (seq (filter (set (keys machines)) (keys body)))]
+    (invalid "machine instances change only through transitions" {:fields (vec fields)}))
+  (validated compiled (reduce-kv (fn [doc k v] (if (nil? v) (dissoc doc k) (assoc doc k v)))
+                                 current
+                                 body)))
+
+(defn transition
+  "Returns `current` after `transition-name` on the machine attached at `field`, with
+  `body` setting the attributes the transition declares it `sets`. Throws `::invalid`,
+  or `::illegal-transition` if the instance is not in a state the transition leaves from."
+  [{:keys [machines] :as compiled} current field transition-name body]
+  (let [machine (or (get machines field)
+                    (invalid (str "no machine is attached at " (name field)) {:field field}))
+        {:keys [from to sets]} (or (get-in machine [:transitions transition-name])
+                                   (invalid (str "no transition " (name transition-name) " on "
+                                                 (name field))
+                                            {:field field :transition transition-name}))
+        state (get-in current [field :state])]
+    (when-not (some #{state} from)
+      (throw (ex-info (str (name transition-name) " cannot leave " state)
+                      {:type ::illegal-transition :state state :from from})))
+    (when-let [extra (seq (remove (set (keys sets)) (keys body)))]
+      (invalid (str (name transition-name) " does not set " (pr-str (vec extra)))
+               {:allowed (vec (keys sets))}))
+    (when-let [missing (seq (for [[k {:keys [required]}] sets
+                                  :when (and required (nil? (get body k)))]
+                              k))]
+      (invalid (str (name transition-name) " requires " (pr-str (vec missing))) {}))
+    (validated compiled (update current field merge body {:state to}))))
+
+(defn ->row
+  "Flattens a nested-form entity into the row XTDB stores: machine instance attributes
+  become `:field/attr` keys, and nils are dropped."
+  [{:keys [machines]} id doc op transition-name]
+  (let [flat (reduce-kv (fn [row k v]
+                          (if (contains? machines k)
+                            (into row (for [[ik iv] v] [(keyword (name k) (name ik)) iv]))
+                            (assoc row k v)))
+                        {}
+                        doc)]
+    (-> (into {} (remove (comp nil? val)) flat)
+        (assoc :xt/id id
+               (keyword system-namespace "op") (name op))
+        (cond-> transition-name (assoc (keyword system-namespace "transition") transition-name)))))
+
+(defn- normalise
+  [v]
+  (if (instance? ZonedDateTime v) (.toInstant ^ZonedDateTime v) v))
+
+(defn ->entity
+  "The nested form of a stored `row`: `{:id .. :entity {..} :circus {..}}`, where
+  `:circus` holds the system columns and any XTDB temporal columns."
+  [{:keys [machines]} row]
+  (reduce-kv (fn [acc k v]
+               (let [v (normalise v)
+                     ns (namespace k)]
+                 (cond
+                   (= :xt/id k) (assoc acc :id v)
+                   (= "xt" ns) (assoc-in acc [:circus (keyword (name k))] v)
+                   (= system-namespace ns) (assoc-in acc [:circus (keyword (name k))] v)
+                   (and ns (contains? machines (keyword ns))) (assoc-in acc [:entity (keyword ns)
+                                                                             (keyword (name k))] v)
+                   :else (assoc-in acc [:entity k] v))))
+             {:entity {}}
+             row))

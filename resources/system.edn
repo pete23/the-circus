@@ -1,1 +1,8 @@
-{:the-circus.xtdb/node {:dir "data/xtdb"}}
+{:the-circus.xtdb/node {:dir "data/xtdb"}
+ :the-circus.registry/registry {:node #ig/ref :the-circus.xtdb/node}
+ :the-circus.writer/writer {:node #ig/ref :the-circus.xtdb/node
+                            :registry #ig/ref :the-circus.registry/registry}
+ :the-circus.http/server {:port 8080
+                          :node #ig/ref :the-circus.xtdb/node
+                          :registry #ig/ref :the-circus.registry/registry
+                          :writer #ig/ref :the-circus.writer/writer}}

@@ -1,0 +1,185 @@
+(ns the-circus.http
+  "The HTTP boundary. Routes, JSON in and out, and the mapping from `ex-info` types to
+  `application/problem+json`. Nothing else catches exceptions to translate them.
+
+  `/m/{type}` and `/s/{machine}` are routes onto `/e/entity/{type}` and
+  `/e/machine/{machine}` (ADR 0021, 0025); there is one set of handlers."
+  (:require [clojure.string :as str]
+            [integrant.core :as ig]
+            [jsonista.core :as json]
+            [org.httpkit.server :as http-kit]
+            [reitit.ring :as ring]
+            [the-circus.feed :as feed]
+            [the-circus.ops :as ops]
+            [the-circus.registry :as registry]
+            [the-circus.resolve :as resolve]
+            [the-circus.writer :as writer])
+  (:import [java.net URLDecoder]
+           [java.nio.charset StandardCharsets]
+           [java.time Instant LocalDate]
+           [java.util UUID]))
+
+(def ^:private mapper
+  (json/object-mapper
+   {:decode-key-fn true
+    :encoders {Instant (fn [x ^com.fasterxml.jackson.core.JsonGenerator gen] (.writeString gen (str x)))
+               LocalDate (fn [x ^com.fasterxml.jackson.core.JsonGenerator gen] (.writeString gen (str x)))}}))
+
+(defn- json-response
+  [status body]
+  {:status status
+   :headers {"content-type" "application/json"}
+   :body (json/write-value-as-string body mapper)})
+
+(def ^:private problem-status
+  {::resolve/not-found 404
+   ::ops/invalid 422
+   ::ops/illegal-transition 409
+   ::writer/conflict 409
+   ::writer/frozen 409
+   ::writer/breaking-not-acknowledged 428
+   ::writer/not-implemented 501
+   ::bad-request 400})
+
+(defn- problem
+  [status title data]
+  {:status status
+   :headers {"content-type" "application/problem+json"}
+   :body (json/write-value-as-string
+          (merge {:type (some-> (:type data) str (subs 1)) :title title :status status}
+                 (dissoc data :type))
+          mapper)})
+
+(defn- wrap-problems
+  [handler]
+  (fn [request]
+    (try
+      (handler request)
+      (catch clojure.lang.ExceptionInfo e
+        (if-let [status (problem-status (:type (ex-data e)))]
+          (problem status (ex-message e) (ex-data e))
+          (throw e))))))
+
+(defn- query-params
+  [{:keys [query-string]}]
+  (into {}
+        (for [pair (some-> query-string (str/split #"&"))
+              :let [[k v] (str/split pair #"=" 2)]]
+          [(keyword (URLDecoder/decode ^String k StandardCharsets/UTF_8))
+           (some-> v (URLDecoder/decode StandardCharsets/UTF_8))])))
+
+(defn- body
+  [request]
+  (if-let [in (:body request)]
+    (let [parsed (try (json/read-value in mapper)
+                      (catch Exception _
+                        (throw (ex-info "the body is not JSON" {:type ::bad-request}))))]
+      (if (map? parsed)
+        parsed
+        (throw (ex-info "the body must be a JSON object" {:type ::bad-request}))))
+    {}))
+
+(defn- valid-at
+  [request]
+  (when-let [v (:valid-at (query-params request))]
+    (try (Instant/parse v)
+         (catch Exception _ (throw (ex-info "valid-at must be an ISO instant" {:type ::bad-request}))))))
+
+(defn- provenance
+  [{:keys [headers]}]
+  {:actor (get headers "circus-actor" "anonymous")
+   :reason (get headers "circus-reason")
+   :request-id (str (UUID/randomUUID))})
+
+(defn- compiled
+  [registry type-name]
+  (or (registry/compiled-type registry type-name)
+      (throw (ex-info (str "no entity type " type-name) {:type ::resolve/not-found}))))
+
+(defn- render
+  [{:keys [id entity]}]
+  (assoc entity :id id))
+
+(defn- write
+  [{:keys [writer]} request op type-name & {:as more}]
+  (let [result (writer/write! writer (merge {:type type-name
+                                             :op op
+                                             :body (if (contains? more :body) (:body more) (body request))
+                                             :dry-run? (= "true" (:dry-run (query-params request)))
+                                             :provenance (provenance request)
+                                             :breaking? (= "acknowledged"
+                                                           (get-in request [:headers "circus-breaking"]))}
+                                            more))]
+    (json-response (if (and (= :create op) (not (:dry-run result))) 201 200)
+                   (cond-> (render result) (:dry-run result) (assoc :dry-run true)))))
+
+(defn- list-entities
+  [{:keys [node registry]} request type-name]
+  (let [c (compiled registry type-name)]
+    (json-response 200 (for [row (resolve/rows node c {} {:valid-at (valid-at request)})]
+                         (render (ops/->entity c row))))))
+
+(defn- read-entity
+  [{:keys [node registry]} request type-name segment]
+  (let [c (compiled registry type-name)
+        opts {:valid-at (valid-at request)}
+        id (resolve/id node c segment opts)]
+    (if-let [found (resolve/entity node c id opts)]
+      (json-response 200 (render found))
+      (throw (ex-info (str "no " type-name " " segment) {:type ::resolve/not-found})))))
+
+(defn- history
+  [{:keys [node registry]} type-name segment]
+  (let [c (compiled registry type-name)]
+    (json-response 200 (feed/entity-history node c (resolve/id node c segment {})))))
+
+(defn- transition-route
+  [deps type-name segment {:keys [field transition]} request]
+  (write deps request :transition type-name
+         :id segment :field (keyword field) :transition (keyword transition)))
+
+(defn- routes
+  [deps]
+  (let [p :path-params
+        definition-routes
+        (fn [prefix type-name]
+          [[prefix {:get #(list-entities deps % type-name)
+                    ;; The body is the definition; the row wraps it (ADR 0021).
+                    :post #(let [definition (body %)]
+                             (write deps % :create type-name
+                                    :body {:name (:name definition) :definition definition}))}]
+           [(str prefix "/:name") {:get #(read-entity deps % type-name (get-in % [p :name]))}]
+           [(str prefix "/:name/history") {:get #(history deps type-name (get-in % [p :name]))}]
+           [(str prefix "/:name/t/:field/:transition")
+            {:post #(transition-route deps type-name (get-in % [p :name]) (p %) %)}]])]
+    (concat
+     (definition-routes "/m" "entity")
+     (definition-routes "/s" "machine")
+     [["/e/:type" {:get #(list-entities deps % (get-in % [p :type]))
+                   :post #(write deps % :create (get-in % [p :type]))}]
+      ["/e/:type/:id" {:get #(read-entity deps % (get-in % [p :type]) (get-in % [p :id]))
+                       :patch #(write deps % :update (get-in % [p :type]) :id (get-in % [p :id]))}]
+      ["/e/:type/:id/history" {:get #(history deps (get-in % [p :type]) (get-in % [p :id]))}]
+      ["/e/:type/:id/t/:field/:transition"
+       {:post #(transition-route deps (get-in % [p :type]) (get-in % [p :id]) (p %) %)}]])))
+
+(defn handler
+  "The Ring handler for the whole API, given its dependencies `{:node :registry :writer}`."
+  [deps]
+  (wrap-problems
+   (ring/ring-handler
+    (ring/router (vec (routes deps)) {:conflicts nil})
+    (fn [_] (problem 404 "no such route" {}))
+    {:inject-match? false :inject-router? false})))
+
+(defn port
+  "The port a running `server` is listening on."
+  [server]
+  (http-kit/server-port (:server server)))
+
+(defmethod ig/init-key ::server [_ {:keys [port] :as deps}]
+  {:server (http-kit/run-server (handler (dissoc deps :port))
+                                {:port port :legacy-return-value? false})})
+
+(defmethod ig/halt-key! ::server [_ {:keys [server]}]
+  @(http-kit/server-stop! server))

@@ -36,11 +36,10 @@ the-circus.system          read system.edn, init/halt; integrant.repl hooks
 ── pure core (no IO) ───────────────────────────────────────────
 the-circus.metamodel       bootstrap `entity` definition; Malli schema of a definition;
                            integrity rules
-the-circus.compile         definition → validators, defaults, transition table
-the-circus.machine         is this transition legal, what does it set; attachment
-                           and instance shape
-the-circus.ops             create/update/transition/repair/erase/batch as data;
-                           op + definition → tx ops or failures
+the-circus.compile         definition → Malli schema of the nested form, JSON decoder,
+                           resolved machines
+the-circus.ops             create/update/transition/repair/erase/batch as pure functions,
+                           including transition legality; nested form ⇄ stored rows
 the-circus.classify        old definition × new definition → additive | breaking, and why
 the-circus.transform       JSONata wrapper, time and memory limits
 the-circus.query           JSON query → XTDB query
@@ -70,9 +69,12 @@ A write: `http` → `resolve` → `writer` → (`ops` + `registry`) → `xtdb`, 
 - Local single node (on-disk log and storage) for development; Kafka log and S3 storage for shared deployments.
 - Each entity type is stored in its own XTDB table, keyed by an **internal, stable type ID**, not by its public name. This lets a type gain a new name (ADR 0010) without moving data.
 - Entity type definitions are themselves stored in XTDB with valid time, so the definition in force at any point can be read back.
-- Each entity version records the schema version it was written under.
+- Each entity version records the schema version it was written under. (Not built yet.)
+- XTDB creates a table on its first write, and querying a table that has never been written is an error. Reads treat a missing table as empty.
+- Machine instances are nested in the API (`{"email": {"state": ...}}`) and flattened in storage (`:email/state`, column `email$state`).
+- Transaction IDs on a persistent node are log offsets, not a sequence. History cursors are always "after this ID", never "the next ID".
 - Every transaction carries provenance: actor, caller kind, reason (where required) and request ID, as XTDB transaction metadata, readable from `xt.txs`. No extra row. Provenance never copies the request.
-- Every entity version carries two system columns, alongside XTDB's own: `_circus/op` (`create`, `update`, `transition`, `repair`) and `_circus/transition` (`{field}/{transition}`, when there is one). With these, every change can be read back from the transaction history without any separate record (ADR 0024).
+- Every entity version carries two system columns, alongside XTDB's own: `circus/op` (`create`, `update`, `transition`, `repair`) and `circus/transition` (`{field}/{transition}`, when there is one). With these, every change can be read back from the transaction history without any separate record (ADR 0024).
 
 ## Metamodel (ADR 0003, 0004)
 
@@ -314,7 +316,7 @@ GET /history?after={tx}&type=…            everything, filtered
 ```
 
 - The cursor is the XTDB transaction ID. Clients hold their own cursors; we hold no subscriber state.
-- Each change is rendered from the transaction history: the entity version, `_circus/op`, `_circus/transition`, and provenance.
+- Each change is rendered from the transaction history: the entity version, `circus/op`, `circus/transition`, and provenance.
 - Filters: `?op=`, `?transition={field}/{name}`, and on `/history` `?machine={name}&transition={name}`, which follows a machine across every type that attaches it (every email confirmation, anywhere).
 - **SSE** is `Accept: text/event-stream` on the same URLs: the same query, held open. `Last-Event-ID` is the cursor.
 - **Long-poll** is `?wait=30s` on the same URLs, for agents waiting on a condition.

@@ -14,3 +14,17 @@ Specifically, by co-opting an append-only bitemporal database, then layering a d
 - [Tech spec](docs/tech-spec.md): architecture, metamodel, APIs and open questions.
 - [Decision records](docs/adr/): one file per decision.
 - [Coding standards](docs/coding-standards.md): how code is written here.
+
+## Running it
+
+Needs a JDK (21+) and the Clojure CLI.
+
+```
+clojure -M:jvm:run          # API on :8080, data in ./data/xtdb
+clojure -M:jvm:test         # tests, including an end-to-end run over HTTP
+clojure -M:lint             # clj-kondo, warnings fail
+clojure -M:fmt              # cljfmt check
+clojure -M:jvm:dev          # REPL; then (go), (reset), (halt), in memory
+```
+
+`test/the_circus/end_to_end_test.clj` is the best tour of what works today.

@@ -1,6 +1,7 @@
 (ns the-circus.xtdb
   "The XTDB node, and thin functions over it. Nothing smart lives here."
-  (:require [integrant.core :as ig]
+  (:require [clojure.string :as str]
+            [integrant.core :as ig]
             [xtdb.api :as xt]
             [xtdb.node :as xtn])
   (:import [java.nio.file Path]
@@ -42,11 +43,25 @@
   ([node query] (xt/q node query))
   ([node query opts] (xt/q node query opts)))
 
+(defn- table-not-found?
+  [e]
+  (some #(= "xtdb.sql.BaseTableNotFound" (.getName (class %))) (:errors (ex-data e))))
+
+(defn q-table
+  "Runs `sql` with `{table}` replaced by `table`'s SQL name, and `args`. A table that has
+  never been written to does not exist in XTDB; here it reads as empty."
+  [node table sql & args]
+  (try
+    (xt/q node (into [(str/replace sql "{table}" (name table))] args))
+    (catch Exception e
+      (if (table-not-found? e) [] (throw e)))))
+
 (defn execute-tx
-  "Submits `tx-ops` to `node` and waits for them to be indexed. Returns the tx key.
-  A failed transaction (e.g. an `ASSERT`) throws."
-  [node tx-ops]
-  (xt/execute-tx node tx-ops))
+  "Submits `tx-ops` to `node` with transaction `metadata` (provenance, ADR 0024) and waits
+  for them to be indexed. Returns the tx key. A failed transaction (e.g. an `ASSERT`)
+  throws."
+  ([node tx-ops] (xt/execute-tx node tx-ops))
+  ([node tx-ops metadata] (xt/execute-tx node tx-ops {:metadata metadata})))
 
 (defmethod ig/init-key ::node [_ opts]
   (start opts))
