@@ -1,0 +1,34 @@
+{:paths ["src" "resources"]
+
+ :deps {org.clojure/clojure {:mvn/version "1.12.8"}
+        com.xtdb/xtdb-api {:mvn/version "2.2.1"}
+        com.xtdb/xtdb-core {:mvn/version "2.2.1"}
+        integrant/integrant {:mvn/version "1.0.1"}
+        metosin/malli {:mvn/version "0.20.4"}
+        metosin/jsonista {:mvn/version "1.0.2"}
+        metosin/reitit {:mvn/version "0.11.0"}
+        http-kit/http-kit {:mvn/version "2.9.0"}}
+
+ ;; XTDB uses Apache Arrow, which needs these on any recent JDK.
+ :aliases {:jvm {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
+                            "--sun-misc-unsafe-memory-access=allow"
+                            "--enable-native-access=ALL-UNNAMED"
+                            "-Dio.netty.tryReflectionSetAccessible=true"]}
+
+           :dev {:extra-paths ["dev"]
+                 :extra-deps {integrant/repl {:mvn/version "0.5.1"}}}
+
+           :test {:extra-paths ["test"]
+                  :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
+                  :main-opts ["-m" "kaocha.runner"]}
+
+           :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.12.07"}}
+                  :main-opts ["-m" "clj-kondo.main" "--fail-level" "warning" "--lint" "src" "test" "dev"]}
+
+           :fmt {:replace-deps {dev.weavejester/cljfmt {:mvn/version "0.16.6"}}
+                 :main-opts ["-m" "cljfmt.main" "check"]}
+
+           :fmt/fix {:replace-deps {dev.weavejester/cljfmt {:mvn/version "0.16.6"}}
+                     :main-opts ["-m" "cljfmt.main" "fix"]}
+
+           :run {:main-opts ["-m" "the-circus"]}}}

@@ -1,0 +1,55 @@
+(ns the-circus.xtdb
+  "The XTDB node, and thin functions over it. Nothing smart lives here."
+  (:require [integrant.core :as ig]
+            [xtdb.api :as xt]
+            [xtdb.node :as xtn])
+  (:import [java.nio.file Path]
+           [xtdb.api Xtdb$Config]))
+
+(defn- config
+  "Returns an XTDB node config. `dir` nil means in-memory.
+
+  The Flight SQL and Postgres wire servers are always off: agents reach data only
+  through our API (ADR 0012)."
+  ^Xtdb$Config [{:keys [dir]}]
+  (doto ^Xtdb$Config (xtn/->config
+                      (cond-> {:server nil}
+                        dir (assoc :log [:local {:path (str (Path/of dir (into-array String ["log"])))}]
+                                   :storage [:local {:path (str (Path/of dir (into-array String
+                                                                                         ["objects"])))}])))
+    (.setFlightSql nil)
+    (.setServer nil)))
+
+(defn- caught-up?
+  [node]
+  (let [{:keys [latest-submitted-msg-ids latest-processed-msg-ids]} (xt/status node)]
+    (every? (fn [[db submitted]]
+              (>= (or (last (get latest-processed-msg-ids db)) -1)
+                  (or (last submitted) -1)))
+            latest-submitted-msg-ids)))
+
+(defn start
+  "Starts an XTDB node and waits until it has replayed its log, so the first query sees
+  everything already written. Returns the node, which must be closed."
+  [opts]
+  (let [node (xtn/start-node (config opts))]
+    (while (not (caught-up? node))
+      (Thread/sleep 10))
+    node))
+
+(defn q
+  "Runs `query` (SQL string, or `[sql & args]`) against `node`. Returns a vector of rows."
+  ([node query] (xt/q node query))
+  ([node query opts] (xt/q node query opts)))
+
+(defn execute-tx
+  "Submits `tx-ops` to `node` and waits for them to be indexed. Returns the tx key.
+  A failed transaction (e.g. an `ASSERT`) throws."
+  [node tx-ops]
+  (xt/execute-tx node tx-ops))
+
+(defmethod ig/init-key ::node [_ opts]
+  (start opts))
+
+(defmethod ig/halt-key! ::node [_ ^java.lang.AutoCloseable node]
+  (.close node))

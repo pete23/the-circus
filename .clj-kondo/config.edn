@@ -1,0 +1,5 @@
+{:output {:exclude-files ["^\\.clj-kondo/"]}
+ :linters {:line-length {:max-line-length 110 :level :warning}
+           :docstring-leading-trailing-whitespace {:level :warning}
+           :missing-docstring {:level :warning}
+           :redundant-ignore {:level :warning}}}

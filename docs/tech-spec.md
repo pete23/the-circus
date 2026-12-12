@@ -71,7 +71,7 @@ A write: `http` → `resolve` → `writer` → (`ops` + `registry`) → `xtdb`, 
 - Each entity type is stored in its own XTDB table, keyed by an **internal, stable type ID**, not by its public name. This lets a type gain a new name (ADR 0010) without moving data.
 - Entity type definitions are themselves stored in XTDB with valid time, so the definition in force at any point can be read back.
 - Each entity version records the schema version it was written under.
-- Every transaction carries provenance: actor, caller kind, reason (where required) and request ID. One small row per transaction, or XTDB transaction user-metadata if 2.x supports it (to verify). Provenance never copies the request.
+- Every transaction carries provenance: actor, caller kind, reason (where required) and request ID, as XTDB transaction metadata, readable from `xt.txs`. No extra row. Provenance never copies the request.
 - Every entity version carries two system columns, alongside XTDB's own: `_circus/op` (`create`, `update`, `transition`, `repair`) and `_circus/transition` (`{field}/{transition}`, when there is one). With these, every change can be read back from the transaction history without any separate record (ADR 0024).
 
 ## Metamodel (ADR 0003, 0004)
@@ -97,7 +97,7 @@ Definitions are data (EDN internally, JSON at the API), compiled to Malli for va
 
 Definitions are validated as a whole (**metamodel integrity**): transitions reference declared states, transition names are unique within a machine (ADR 0023), a transition sets only its machine's attributes, attachments name existing machines, references point at existing types, uniqueness constraints name declared attributes, at most one is the path key, defaults conform to their attribute's type, and a type cannot be renamed or retired in a way that leaves a reference pointing nowhere.
 
-Domain logic is **declarative only** (ADR 0009): types, required fields, ranges, uniqueness, referential integrity and transition guards as simple predicates, including one aggregate over owned references ("all owned `signature`s are `signed`"). Anything richer lives in the apps built on top.
+Domain logic is **declarative only** (ADR 0009): types, required fields, ranges, uniqueness, referential integrity and transition guards as simple predicates, including `any` / `all` / `none` over owned references ("all owned `signature`s are `signed`", "has an owned `offer` in `extended`"). Anything richer lives in the apps built on top.
 
 ### Example definition
 
@@ -119,7 +119,6 @@ Domain logic is **declarative only** (ADR 0009): types, required fields, ranges,
     "status": {
       "inline": true,
       "attributes": {
-        "offered-salary":   {"type": "money"},
         "rejection-reason": {"type": "string"}
       },
       "initial": "applied",
@@ -128,8 +127,7 @@ Domain logic is **declarative only** (ADR 0009): types, required fields, ranges,
       "transitions": {
         "screen":    {"from": ["applied"],                                  "to": "screening"},
         "interview": {"from": ["screening"],                                "to": "interviewing"},
-        "offer":     {"from": ["interviewing"],                             "to": "offered",
-                      "sets": {"offered-salary": {"required": true}}},
+        "offer":     {"from": ["interviewing"],                             "to": "offered"},
         "hire":      {"from": ["offered"],                                  "to": "hired"},
         "reject":    {"from": ["applied", "screening", "interviewing", "offered"], "to": "rejected",
                       "sets": {"rejection-reason": {"required": true}}},
@@ -172,10 +170,11 @@ An instance lives inside its entity: `{"email": {"state": "sent", "address": "�
 - A machine declares states, an initial state, terminal states, named transitions and its own attributes.
 - A **named** machine is an entity of the built-in type `machine`, at `/s/{machine}`, and can be attached to any number of types. A **private** machine is written inline in one type's definition (`"inline": true`). Promoting a private machine to a named one is additive if it is identical.
 - An entity type attaches a machine to a field. Each entity carries its own instance under that field: the state plus the machine's attributes. Attaching the same machine twice is fine (`signer-a`, `signer-b`).
-- A transition may declare a guard and the attributes it `sets`, each optionally required. A transition sets only its own machine's attributes, so its input is stored in the instance and nowhere else (ADR 0024). A machine's guards see only its instance; an attachment may add guards over the host entity, including the aggregate over owned references. The reason for a privileged change (retire, a breaking change) is provenance, not an attribute.
+- A transition may declare a guard and the attributes it `sets`, each optionally required. A transition sets only its own machine's attributes, so its input is stored in the instance and nowhere else (ADR 0024). A machine's guards see only its instance; an attachment may add guards over the host entity, including `any` / `all` / `none` over owned references. The reason for a privileged change (retire, a breaking change) is provenance, not an attribute.
 - Transitions are always addressed `POST /e/{type}/{id}/t/{field}/{transition}`. No short form, even for a type with one machine (ADR 0023).
 - `PATCH` cannot change any part of a machine instance; only transitions (and `repair`) can.
 - Attaching a machine to an existing type is additive: every entity gets an instance in the initial state, materialised on apply. Detaching is breaking.
+- A transition records facts about the process (when an email was sent, why someone was rejected). If a transition produces a business thing, that thing is an entity: an `offer` (salary, start date, its own machine) is owned by the application, and the application's `offer` transition is guarded by "has an owned `offer` in `extended`".
 - A variable number of instances (N signatories) is modelling, not a feature: make `signature` its own entity type running the machine, owned by the document, and guard the document's transition with the aggregate.
 - A plain `enum` attribute is allowed and mutable through `PATCH`. It gets none of the above. A state machine is the easy path, not the only path; the platform's skills teach agents when to use one.
 - Nested machines (a transition that waits on another machine) are not in v0.
@@ -340,6 +339,6 @@ Single tenant: one circus per deployment.
 - How long does a renamed type's `308` last, and who decides?
 - Webhooks, if a consumer turns up that cannot pull: delivery guarantees, signing, subscription management.
 - JSONata implementation on the JVM (candidate: dashjoin `jsonata-java`), and limits on time and memory.
-- XTDB 2.x specifics to verify: transaction user-metadata, `ASSERT`, erasure behaviour and log retention, and XTQL vs SQL as the compile target.
+- XTDB 2.x specifics still to verify: log retention under erasure, and XTQL vs SQL as the compile target. Verified on 2.2.1: transaction metadata, `ASSERT` (a failed assert is recorded in `xt.txs` as uncommitted with its error), `ERASE` removing all history of a document, and that Flight SQL and pgwire can both be switched off (Flight SQL is on by default).
 - Refusals (rejected writes) go to the structured application log, not XTDB. Revisit if auditors need them queryable.
 - Atomic application of breaking changes and large batches over very large data sets.

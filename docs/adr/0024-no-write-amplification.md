@@ -8,7 +8,7 @@ With the transaction history as the only record (0015), anything a reader needs 
 ## Decision
 - Every entity version carries two system columns: `_circus/op` (`create`, `update`, `transition`, `repair`) and `_circus/transition` (`{field}/{transition}`).
 - A transition's input lands only on declared attributes: a transition declares the attributes of its machine that it `sets` (e.g. `reject` sets `status/rejection-reason`). There are no free-standing payloads.
-- The reason for a privileged change (retire, a breaking change) is provenance: one small row per transaction with actor, caller kind, reason and request ID, or XTDB transaction user-metadata if supported. Provenance never copies the request.
+- The reason for a privileged change (retire, a breaking change) is provenance: actor, caller kind, reason and request ID, carried as XTDB transaction metadata (`execute-tx` with `:metadata`, readable as `user_metadata` on `xt.txs`; verified on 2.2.1). No extra row. Provenance never copies the request.
 - Refusals are not history; they go to the structured application log.
 
 ## Consequences
