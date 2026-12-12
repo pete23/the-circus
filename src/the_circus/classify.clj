@@ -62,6 +62,10 @@
      [(finding (conj path :from) true (str "no longer leaves from " (vec removed)))])
    (when (seq (remove (set (:from old)) (:from new)))
      [(finding (conj path :from) false "leaves from more states")])
+   (when (and (:guard new) (not= (:guard old) (:guard new)))
+     [(finding (conj path :guard) true "a new or changed guard can refuse requests that used to work")])
+   (when (and (:guard old) (not (:guard new)))
+     [(finding (conj path :guard) false "a guard was removed")])
    (for [k (keys (:sets old)) :when (not (contains? (:sets new) k))]
      (finding (conj path :sets k) true "no longer sets this attribute: requests that send it fail"))
    (for [[k {:keys [required]}] (:sets new)
@@ -111,6 +115,17 @@
        (finding [:machines k] true (str "a new machine whose required attributes " (vec blocking)
                                         " have no default: existing entities cannot conform"))
        (finding [:machines k] false "a new machine; existing entities start in its initial state")))
+   (for [[k attachment] new
+         :let [old-guards (get-in old [k :guards])]
+         :when (contains? old k)
+         [t g] (:guards attachment)
+         :when (not= g (get old-guards t))]
+     (finding [:machines k :guards t] true "a new or changed guard can refuse requests that used to work"))
+   (for [[k attachment] new
+         :when (contains? old k)
+         t (keys (get-in old [k :guards]))
+         :when (not (contains? (:guards attachment) t))]
+     (finding [:machines k :guards t] false "a guard was removed"))
    (mapcat (fn [[k attachment]]
              (when-let [old-attachment (get old k)]
                (cond

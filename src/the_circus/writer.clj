@@ -8,6 +8,7 @@
             [integrant.core :as ig]
             [the-circus.classify :as classify]
             [the-circus.compile :as compile]
+            [the-circus.guard :as guard]
             [the-circus.metamodel :as mm]
             [the-circus.ops :as ops]
             [the-circus.registry :as registry]
@@ -104,6 +105,7 @@
                  [{:path [:circus] :message "the field name circus is reserved (ADR 0024)"}])
                (mm/entity-definition-problems definition
                                               {:types (into (registry/type-names registry) batch-types)
+                                               :machine-definitions (registry/machine-definitions registry)
                                                :machines (registry/active-machine-names registry)}))
      "machine" (mm/machine-definition-problems definition)
      nil)))
@@ -150,6 +152,23 @@
           :when target-id]
     (when-not (view-entity ctx (registry/compiled-type (reg ctx) type) target-id)
       (fail ::ops/invalid (str (name k) " refers to a " type " that does not exist") {:field k}))))
+
+(defn- check-guards!
+  "A transition happens only if its machine's guard holds for the instance, and its
+  attachment's guard holds for the whole entity (ADR 0025). Both see the entity as it is
+  before the transition."
+  [ctx compiled id current field transition]
+  (let [machine-guard (get-in compiled [:machines field :transitions transition :guard])
+        attachment-guard (get-in compiled [:definition :machines field :guards transition])
+        children (fn [type via]
+                   (when-let [c (registry/compiled-type (reg ctx) type)]
+                     (for [row (view-rows ctx c {via id})] (:entity (ops/->entity c row)))))
+        refuse #(fail ::guard-failed (str (name field) "/" (name transition) ": " %)
+                      {:field field :transition transition})]
+    (when (and machine-guard (not (guard/holds? machine-guard (get current field) (constantly []))))
+      (refuse "the machine's guard does not hold"))
+    (when (and attachment-guard (not (guard/holds? attachment-guard current children)))
+      (refuse "the attachment's guard does not hold"))))
 
 (defn- recompile
   "`compiled` with a new `definition`, against `machine-defs`, keeping its identity."
@@ -236,6 +255,8 @@
                      (= "retired" (get-in current [:status :state]))
                      (not= :revive transition))
             (fail ::frozen "a retired definition can only be revived"))
+        _ (when (= :transition op)
+            (check-guards! ctx compiled id current (:field request) transition))
         entity (next-entity compiled current request)]
     (check-definition! ctx compiled op transition entity breaking?)
     (check-unique! ctx compiled id entity)

@@ -38,6 +38,7 @@
    ::writer/conflict 409
    ::writer/frozen 409
    ::writer/breaking-change 409
+   ::writer/guard-failed 409
    ::writer/breaking-not-acknowledged 428
    ::writer/not-implemented 501
    ::bad-request 400})

@@ -87,7 +87,7 @@ Building blocks:
 | Entity type | Named, versioned. The name is its URL path segment. |
 | Attribute | From a closed set of types (string, integer, decimal, boolean, date, instant, enum, money, quantity-with-unit, ...). Required or optional, with simple constraints (range, length, pattern) and an optional default. |
 | Uniqueness | One or more attributes that must be unique at any instant of valid time (ADR 0013). Natural keys live here; IDs are always minted by us. One single-attribute constraint may be marked as the `path-key` (ADR 0022). |
-| Reference | To another entity type, with cardinality and ownership (owned vs associated). |
+| Reference | To another entity type, with cardinality and ownership (owned vs associated). `owned` points from child to owner: `offer.application` with ownership `owned` means the offer belongs to the application. |
 | State machine | States, an initial state, terminal states, named transitions with guards, and the machine's own attributes. Named and reusable (built-in type `machine`, at `/s/{machine}`), or private and inline. An entity type **attaches** a machine to a field; each entity carries its own instance. Only changeable through transitions. The idiomatic home for anything with states (ADR 0004, 0025). |
 | Time semantics | Marks attributes whose valid time is business-meaningful (e.g. an effective date), as opposed to bookkeeping. |
 | Sensitivity | Marks personal data, which drives erasure (ADR 0019). |

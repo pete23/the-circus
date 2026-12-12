@@ -57,3 +57,12 @@
     (is (breaking? opening (update opening :unique conj [:level]))))
   (testing "an existing state becoming terminal"
     (is (breaking? opening (update-in opening [:machines :status :terminal] conj "open")))))
+
+(deftest guards
+  (let [guarded (assoc-in opening [:machines :status :guards :publish] {:present [:title]})]
+    (testing "a new guard can refuse what used to work"
+      (is (breaking? opening guarded))
+      (is (breaking? opening (assoc-in opening [:machines :status :transitions :publish :guard]
+                                       {:present [:reason]}))))
+    (testing "dropping a guard only allows more"
+      (is (not (breaking? guarded opening))))))
