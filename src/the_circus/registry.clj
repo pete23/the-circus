@@ -68,6 +68,16 @@
   [registry type-name]
   (get-in @registry [:types type-name]))
 
+(defn machine-definitions
+  "Name → definition of every named machine."
+  [registry]
+  (update-vals (:machines @registry) :definition))
+
+(defn compiled-types
+  "Every compiled type."
+  [registry]
+  (vals (:types @registry)))
+
 (defn type-names
   "Names of every type, built-in included."
   [registry]

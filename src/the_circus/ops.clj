@@ -46,15 +46,50 @@
                         (with-defaults (:attributes definition) body)
                         machines)))
 
+(defn merge-patch
+  "Applies JSON merge `patch` (RFC 7396) to `target`: maps merge recursively, `nil`
+  removes, anything else replaces."
+  [target patch]
+  (reduce-kv (fn [t k v]
+               (cond
+                 (nil? v) (dissoc t k)
+                 (and (map? v) (map? (get t k))) (assoc t k (merge-patch (get t k) v))
+                 :else (assoc t k v)))
+             (or target {})
+             patch))
+
 (defn update-entity
-  "Returns `current` with `body` merged over it. A `nil` value removes an attribute.
-  Machine instances cannot be changed this way (ADR 0004). Throws `::invalid`."
+  "Returns `current` with merge patch `body` applied. Machine instances cannot be
+  changed this way (ADR 0004). Throws `::invalid`."
   [{:keys [machines] :as compiled} current body]
   (when-let [fields (seq (filter (set (keys machines)) (keys body)))]
     (invalid "machine instances change only through transitions" {:fields (vec fields)}))
-  (validated compiled (reduce-kv (fn [doc k v] (if (nil? v) (dissoc doc k) (assoc doc k v)))
-                                 current
-                                 body)))
+  (validated compiled (merge-patch current body)))
+
+(defn- new-defaults
+  "Defaults of attributes in `new-attributes` that are not in `old-attributes`."
+  [old-attributes new-attributes]
+  (into {} (for [[k attr] new-attributes
+                 :when (and (contains? attr :default) (not (contains? old-attributes k)))]
+             [k (:default attr)])))
+
+(defn materialise
+  "Returns `doc`, written under `old` compiled type, as it must be under `new` after an
+  additive change: defaults of new attributes filled in, and each new machine instance
+  started in its initial state (ADR 0005). Changed defaults of existing attributes are
+  not applied; they affect future writes only."
+  [old new doc]
+  (let [top (new-defaults (get-in old [:definition :attributes]) (get-in new [:definition :attributes]))
+        doc (merge top doc)]
+    (reduce-kv (fn [doc field machine]
+                 (if-let [old-machine (get-in old [:machines field])]
+                   (update doc field #(merge (new-defaults (:attributes old-machine)
+                                                           (:attributes machine))
+                                             %))
+                   (assoc doc field (-> (new-defaults {} (:attributes machine))
+                                        (assoc :state (:initial machine))))))
+               doc
+               (:machines new))))
 
 (defn transition
   "Returns `current` after `transition-name` on the machine attached at `field`, with

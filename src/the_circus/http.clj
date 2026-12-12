@@ -37,6 +37,7 @@
    ::ops/illegal-transition 409
    ::writer/conflict 409
    ::writer/frozen 409
+   ::writer/breaking-change 409
    ::writer/breaking-not-acknowledged 428
    ::writer/not-implemented 501
    ::bad-request 400})
@@ -97,8 +98,9 @@
       (throw (ex-info (str "no entity type " type-name) {:type ::resolve/not-found}))))
 
 (defn- render
-  [{:keys [id entity]}]
-  (assoc entity :id id))
+  [{:keys [id entity changes migrated]}]
+  (cond-> (assoc entity :id id)
+    changes (assoc :changes changes :migrated migrated)))
 
 (defn- write
   [{:keys [writer]} request op type-name & {:as more}]
@@ -148,7 +150,10 @@
                     :post #(let [definition (body %)]
                              (write deps % :create type-name
                                     :body {:name (:name definition) :definition definition}))}]
-           [(str prefix "/:name") {:get #(read-entity deps % type-name (get-in % [p :name]))}]
+           [(str prefix "/:name") {:get #(read-entity deps % type-name (get-in % [p :name]))
+                                   ;; A merge patch of the definition (ADR 0005).
+                                   :patch #(write deps % :update type-name
+                                                  :id (get-in % [p :name]) :body {:definition (body %)})}]
            [(str prefix "/:name/history") {:get #(history deps type-name (get-in % [p :name]))}]
            [(str prefix "/:name/t/:field/:transition")
             {:post #(transition-route deps type-name (get-in % [p :name]) (p %) %)}]])]

@@ -4,6 +4,8 @@
   provenance, and reload the registry if a definition changed."
   (:require [clojure.string :as str]
             [integrant.core :as ig]
+            [the-circus.classify :as classify]
+            [the-circus.compile :as compile]
             [the-circus.metamodel :as mm]
             [the-circus.ops :as ops]
             [the-circus.registry :as registry]
@@ -50,9 +52,8 @@
   [registry {:keys [name builtin?]} op transition entity breaking?]
   (when builtin?
     (case op
-      :create (when-let [problems (seq (definition-problems registry name entity))]
-                (fail ::ops/invalid "the definition is not sound" {:problems (vec problems)}))
-      :update (fail ::not-implemented "changing a definition is not built yet")
+      (:create :update) (when-let [problems (seq (definition-problems registry name entity))]
+                          (fail ::ops/invalid "the definition is not sound" {:problems (vec problems)}))
       :transition (when (and (= :retire transition) (not breaking?))
                     (fail ::breaking-not-acknowledged
                           (str "retiring is a breaking change: "
@@ -83,6 +84,59 @@
     (when-not (resolve/entity node (registry/compiled-type registry type) target-id {})
       (fail ::ops/invalid (str (name k) " refers to a " type " that does not exist") {:field k}))))
 
+(defn- recompile
+  "`compiled` with a new `definition`, against `machine-defs`, keeping its identity."
+  [compiled definition machine-defs]
+  (merge (compile/compile-type definition machine-defs)
+         (select-keys compiled [:id :name :table :state :builtin?])))
+
+(defn- affected-types
+  "For an update to the definition row `current` of built-in type `type-name`, becoming
+  `entity`: the findings, and `[old new]` compiled pairs for every type whose entities
+  the change reaches."
+  [registry type-name current entity]
+  (let [machine-defs (registry/machine-definitions registry)
+        old-def (:definition current)
+        new-def (:definition entity)]
+    (when (or (contains? registry/builtin-type-ids (:name current)) (= "active-retired" (:name current)))
+      (fail ::ops/invalid "built-in definitions change only with a platform upgrade"))
+    (case type-name
+      "entity"
+      (let [old (registry/compiled-type registry (:name current))]
+        {:findings (classify/entity-type old-def new-def machine-defs)
+         :pairs [[old (recompile old new-def machine-defs)]]})
+
+      "machine"
+      (let [machine-defs (assoc machine-defs (:name current) new-def)]
+        {:findings (classify/machine [] old-def new-def)
+         :pairs (for [c (registry/compiled-types registry)
+                      :when (some #(= (:name current) (:use %)) (vals (get-in c [:definition :machines])))]
+                  [c (recompile c (:definition c) machine-defs)])}))))
+
+(defn- migration-rows
+  "Rows to write so every current entity of each `[old new]` pair conforms to `new`.
+  Entities the change does not touch are not rewritten (ADR 0024)."
+  [node pairs]
+  (for [[old new] pairs
+        row (resolve/rows node old {} {})
+        :let [{:keys [id entity]} (ops/->entity old row)
+              migrated (ops/materialise old new entity)]
+        :when (not= migrated entity)]
+    (do (when-let [problems (compile/problems new migrated)]
+          (fail ::ops/invalid "an additive change left an entity invalid" {:id id :problems problems}))
+        [(:table new) (ops/->row new id migrated :migrate nil)])))
+
+(defn- definition-change
+  "For an update to a definition: refuses a breaking change (ADR 0005), and returns the
+  findings and the migration rows of an additive one."
+  [node registry type-name current entity]
+  (let [{:keys [findings pairs]} (affected-types registry type-name current entity)]
+    (when (classify/breaking? findings)
+      (fail ::breaking-change
+            "this change is breaking: send it to the breaking-changes endpoint"
+            {:changes (vec findings)}))
+    {:changes (vec findings) :rows (vec (migration-rows node pairs))}))
+
 (defn- next-entity
   [compiled current {:keys [op field transition body]}]
   (case op
@@ -108,15 +162,22 @@
     (check-definition! registry compiled op transition entity breaking?)
     (check-unique! node compiled id entity)
     (check-references! node registry compiled entity)
-    (if dry-run?
-      {:id id :entity entity :dry-run true}
-      (let [row (ops/->row compiled id entity op (when transition
-                                                   (str (name (:field request)) "/" (name transition))))
-            tx (xtdb/execute-tx node [[:put-docs (:table compiled) row]]
-                                (into {} (remove (comp nil? val)) provenance))]
-        (when (:builtin? compiled)
-          (registry/reload! registry node))
-        {:id id :entity entity :tx-id (:tx-id tx)}))))
+    (let [{:keys [changes rows]} (when (and (:builtin? compiled) (= :update op))
+                                   (definition-change node registry type current entity))
+          result (cond-> {:id id :entity entity}
+                   changes (assoc :changes changes :migrated (count rows)))]
+      (if dry-run?
+        (assoc result :dry-run true)
+        (let [row (ops/->row compiled id entity op (when transition
+                                                     (str (name (:field request)) "/" (name transition))))
+              ;; The definition and every entity it migrates commit together.
+              tx (xtdb/execute-tx node
+                                  (into [[:put-docs (:table compiled) row]]
+                                        (for [[table r] rows] [:put-docs table r]))
+                                  (into {} (remove (comp nil? val)) provenance))]
+          (when (:builtin? compiled)
+            (registry/reload! registry node))
+          (assoc result :tx-id (:tx-id tx)))))))
 
 (defn write!
   "Performs one write. `request` is `{:type :op :id :field :transition :body :dry-run?

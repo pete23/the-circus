@@ -55,7 +55,7 @@
 
 (deftest one-type-one-machine
   (testing "the built-in types are entities, readable like any other (ADR 0021)"
-    (is (= #{"entity" "machine"} (set (map :name (:body (call "GET" "/m"))))))
+    (is (every? (set (map :name (:body (call "GET" "/m")))) ["entity" "machine"]))
     (is (= "name" (get-in (call "GET" "/m/entity") [:body :definition :path-key]))))
 
   (testing "a named machine and a type that attaches it (ADR 0025)"
@@ -148,3 +148,68 @@
   (testing "errors are problem+json"
     (is (= 404 (:status (call "GET" "/e/nothing"))))
     (is (= 400 (:status (call "POST" "/e/candidate" :body "not json"))))))
+
+(deftest changing-definitions
+  (is (= 201 (:status (call "POST" "/m" :body {:name "opening"
+                                               :attributes {:title {:type "string" :required true}}
+                                               :machines {:status {:inline true
+                                                                   :initial "draft"
+                                                                   :states ["draft" "open" "closed"]
+                                                                   :terminal ["closed"]
+                                                                   :transitions {:publish {:from ["draft"]
+                                                                                           :to "open"}
+                                                                                 :close {:from ["open"]
+                                                                                         :to "closed"}}}}}))))
+  (let [id (get-in (call "POST" "/e/opening" :body {:title "Platform engineer"}) [:body :id])]
+    (testing "a new optional attribute is additive and touches no entity (ADR 0005, 0024)"
+      (let [{:keys [status body]} (call "PATCH" "/m/opening"
+                                        :body {:attributes {:location {:type "string"}}})]
+        (is (= 200 status))
+        (is (= 0 (:migrated body)))
+        (is (not-any? :breaking? (:changes body)))))
+
+    (testing "a new required attribute with a default is materialised, in the same transaction"
+      (is (= 1 (get-in (call "PATCH" "/m/opening?dry-run=true"
+                             :body {:attributes {:remote {:type "boolean" :required true :default false}}})
+                       [:body :migrated])))
+      (is (not (contains? (:body (call "GET" (str "/e/opening/" id))) :remote)) "dry run wrote nothing")
+      (let [{:keys [status body]} (call "PATCH" "/m/opening"
+                                        :body {:attributes {:remote {:type "boolean" :required true
+                                                                     :default false}}})
+            definition-tx (:tx-id (last (:body (call "GET" "/m/opening/history"))))
+            entity-history (:body (call "GET" (str "/e/opening/" id "/history")))]
+        (is (= 200 status))
+        (is (= 1 (:migrated body)))
+        (is (false? (:remote (:body (call "GET" (str "/e/opening/" id))))))
+        (is (= "migrate" (:op (last entity-history))))
+        (is (= definition-tx (:tx-id (last entity-history))))))
+
+    (testing "a new state and transition can be used straight away"
+      (is (= 200 (:status (call "PATCH" "/m/opening"
+                                :body {:machines {:status {:states ["draft" "open" "closed" "paused"]
+                                                           :transitions {:pause {:from ["open"]
+                                                                                 :to "paused"}}}}}))))
+      (is (= 200 (:status (call "POST" (str "/e/opening/" id "/t/status/publish")))))
+      (is (= "paused" (get-in (call "POST" (str "/e/opening/" id "/t/status/pause"))
+                              [:body :status :state]))))
+
+    (testing "a breaking change is refused at PATCH, with the reasons"
+      (let [{:keys [status body]} (call "PATCH" "/m/opening" :body {:attributes {:location nil}})]
+        (is (= 409 status))
+        (is (some :breaking? (:changes body)))))
+
+    (testing "attaching a named machine starts every entity in its initial state"
+      (is (= 201 (:status (call "POST" "/s" :body {:name "approval"
+                                                   :initial "pending"
+                                                   :states ["pending" "approved"]
+                                                   :transitions {:approve {:from ["pending"]
+                                                                           :to "approved"}}}))))
+      (is (= 1 (get-in (call "PATCH" "/m/opening" :body {:machines {:approval {:use "approval"}}})
+                       [:body :migrated])))
+      (is (= "pending" (get-in (call "GET" (str "/e/opening/" id)) [:body :approval :state]))))
+
+    (testing "an additive change to a named machine reaches every type that attaches it (ADR 0025)"
+      (let [{:keys [body]} (call "PATCH" "/s/approval"
+                                 :body {:attributes {:note {:type "string" :required true :default "none"}}})]
+        (is (= 1 (:migrated body))))
+      (is (= "none" (get-in (call "GET" (str "/e/opening/" id)) [:body :approval :note]))))))

@@ -191,9 +191,9 @@ A change is **additive** if it cannot fail and cannot change the meaning of any 
 
 ### API A: additive changes, `PATCH /m/{type}`
 
-A patch whose diff is breaking is refused with a pointer to the breaking endpoint. Examples: a new optional field; a new required field with a declared default; a new state or enum value; a new transition; widening a constraint.
+The body is a JSON merge patch of the definition (RFC 7396); every `PATCH` in the API is a merge patch. The response lists each change and whether it is breaking (`the-circus.classify`). A patch whose diff is breaking is refused with `409` and the reasons. Examples: a new optional field; a new required field with a declared default; a new state or enum value; a new transition; widening a constraint.
 
-Additive changes may write data in one case: a new required field with a default is **materialised** onto every existing entity when the change is applied, as a new version valid from the apply time and attributed to the meta-transaction. A default is applied at write time whenever the field is omitted (on create, and once on apply for existing rows). Changing a default later affects only future writes. Stored data therefore always literally conforms, and queries never need null handling.
+Additive changes may write data in one case: a new required field with a default is **materialised** onto every existing entity when the change is applied, as a new version valid from the apply time, with `circus/op` `migrate`, written in the same transaction as the definition. Entities the change does not touch are not rewritten. A default is applied at write time whenever the field is omitted (on create, and once on apply for existing rows). Changing a default later affects only future writes. Stored data therefore always literally conforms, and queries never need null handling.
 
 ### API B: breaking changes, `POST /m/{type}/breaking-changes`
 
