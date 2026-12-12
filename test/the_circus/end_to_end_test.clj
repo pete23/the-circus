@@ -165,6 +165,16 @@
       (is (= [nil "status/retire" "status/revive"] (map :transition body)))
       (is (= "demo" (get-in (second body) [:provenance :reason])))))
 
+  (testing "a repeated Idempotency-Key returns the original result, and writes nothing (ADR 0013)"
+    (let [first-try (call "POST" "/e/candidate" :body {:handle "kim" :email {:address "k@x.z"}}
+                          :headers {"idempotency-key" "kim-signup-1"})
+          retry (call "POST" "/e/candidate" :body {:handle "kim" :email {:address "k@x.z"}}
+                      :headers {"idempotency-key" "kim-signup-1"})]
+      (is (= 201 (:status first-try)))
+      (is (= 201 (:status retry)) "not a 409 for the duplicate handle")
+      (is (= (get-in first-try [:body :id]) (get-in retry [:body :id])))
+      (is (= 1 (count (filter #(= "kim" (:handle %)) (:body (call "GET" "/e/candidate"))))))))
+
   (testing "errors are problem+json"
     (is (= 404 (:status (call "GET" "/e/nothing"))))
     (is (= 400 (:status (call "POST" "/e/candidate" :body "not json"))))))

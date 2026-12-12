@@ -97,6 +97,7 @@
   [{:keys [headers]}]
   {:actor (get headers "circus-actor" "anonymous")
    :reason (get headers "circus-reason")
+   :idempotency-key (get headers "idempotency-key")
    :request-id (str (UUID/randomUUID))})
 
 (defn- compiled
@@ -119,8 +120,9 @@
                                              :breaking? (= "acknowledged"
                                                            (get-in request [:headers "circus-breaking"]))}
                                             more))]
-    (json-response (if (and (= :create op) (not (:dry-run result))) 201 200)
-                   (cond-> (render result) (:dry-run result) (assoc :dry-run true)))))
+    (cond-> (json-response (if (and (= :create op) (not (:dry-run result))) 201 200)
+                           (cond-> (render result) (:dry-run result) (assoc :dry-run true)))
+      (:replayed result) (assoc-in [:headers "circus-replayed"] "true"))))
 
 (defn- batch
   [{:keys [writer]} request]

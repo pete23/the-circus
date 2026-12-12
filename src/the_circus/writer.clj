@@ -393,17 +393,35 @@
         (swap! commits inc)
         (mapv #(assoc % :tx-id (:tx-id tx)) results)))))
 
+(defn- replay
+  "The results of the committed transaction that carried `idempotency-key`, or nil. The
+  key lives only in that transaction's provenance (ADR 0013, 0024)."
+  [node registry idempotency-key]
+  (when-let [{:keys [xt/id system-time]}
+             (first (xtdb/q node ["SELECT _id, system_time FROM xt.txs
+                                   WHERE committed AND (user_metadata).idempotency_key = ?"
+                                  idempotency-key]))]
+    (let [at (.toInstant ^java.time.ZonedDateTime system-time)]
+      (vec (for [compiled (registry/compiled-types registry)
+                 row (xtdb/q-table node (:table compiled)
+                                   "SELECT * FROM {table} FOR ALL VALID_TIME WHERE _valid_from = ?" at)]
+             (assoc (select-keys (ops/->entity compiled row) [:id :entity]) :tx-id id :replayed true))))))
+
 (defn write-batch!
   "Performs a batch: `{:ops [request ..] :dry-run? :provenance :breaking?}`. Each request
   is `{:type :op :id :field :transition :body}`, with `:op` one of `:create`, `:update`,
   `:transition`, and `:id` a path segment or an earlier temporary ID. A create may
   declare `:$id`, after which `\"$name\"` anywhere in later requests means its UUID.
-  `:provenance` is `{:actor :request-id :reason}`. All or nothing: returns a vector of
+  `:provenance` is `{:actor :request-id :reason :idempotency-key}`. A batch whose
+  idempotency key has been committed before is not applied again: it returns the
+  original results, marked `:replayed`. All or nothing: returns a vector of
   `{:id :entity :tx-id}` (or `:dry-run true`), or throws `ex-info` with a namespaced
   `:type` and writes nothing."
-  [{:keys [lock] :as writer} batch]
+  [{:keys [lock node registry] :as writer} {:keys [provenance dry-run?] :as batch}]
   (locking lock
-    (write-locked writer batch)))
+    (or (when-let [k (and (not dry-run?) (:idempotency-key provenance))]
+          (replay node registry k))
+        (write-locked writer batch))))
 
 (defn write!
   "Performs one write, as a batch of one. See `write-batch!`."

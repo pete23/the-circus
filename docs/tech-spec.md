@@ -69,7 +69,7 @@ A write: `http` → `resolve` → `writer` → (`ops` + `registry`) → `xtdb`, 
 - Local single node (on-disk log and storage) for development; Kafka log and S3 storage for shared deployments.
 - Each entity type is stored in its own XTDB table, keyed by an **internal, stable type ID**, not by its public name. This lets a type gain a new name (ADR 0010) without moving data.
 - Entity type definitions are themselves stored in XTDB with valid time, so the definition in force at any point can be read back.
-- Each entity version records the schema version it was written under. (Not built yet.)
+- The definition an entity version was written under is not stored on it: definitions are bitemporal, so `GET /m/{type}?valid-at={the version's valid-from}` returns it (ADR 0024).
 - XTDB creates a table on its first write, and querying a table that has never been written is an error. Reads treat a missing table as empty.
 - Machine instances are nested in the API (`{"email": {"state": ...}}`) and flattened in storage (`:email/state`, column `email$state`).
 - Transaction IDs on a persistent node are log offsets, not a sequence. History cursors are always "after this ID", never "the next ID".
@@ -276,7 +276,7 @@ GET    /s/{machine}/history               definition versions
 - `{id}` in every data-plane path is either the UUID or, if the type declares a `path-key`, a value of that key (ADR 0022). A UUID-shaped segment is always an ID; path-key values may not be UUID-shaped. With `?valid-at=` a key resolves to its holder at that instant. No current holder gives `404` with who last held it and until when. References always store UUIDs.
 - Transitions are addressed by field and name, `/t/{field}/{transition}`, so two machines (or the same machine attached twice) never collide (ADR 0023).
 - Entity type names are lowercase kebab-case. A rename sets a new `name` and appends the old one to `aliases`; an alias path answers `308` to the current name for a declared period (ADR 0010).
-- Creates accept an `Idempotency-Key` header; a repeated key returns the original result.
+- Every write accepts an `Idempotency-Key` header. The key is stored only in the transaction's provenance; a repeated key returns the original transaction's results (marked `Circus-Replayed: true`) and writes nothing.
 - Every write accepts `?dry-run=true`: full validation, nothing written, the response is what the real write would return.
 - Errors use `application/problem+json`.
 
