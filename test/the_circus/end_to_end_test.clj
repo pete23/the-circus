@@ -31,6 +31,17 @@
     (doseq [[k v] headers] (.header builder k v))
     (.send client (.build builder) (HttpResponse$BodyHandlers/ofString))))
 
+(defn- call-raw-post
+  "POSTs JSON; returns `{:status}` without parsing the body."
+  [path body]
+  (let [response (.send client (-> (HttpRequest/newBuilder (URI. (str *base* path)))
+                                   (.header "content-type" "application/json")
+                                   (.POST (HttpRequest$BodyPublishers/ofString
+                                           (json/write-value-as-string body)))
+                                   (.build))
+                        (HttpResponse$BodyHandlers/ofString))]
+    {:status (.statusCode response)}))
+
 (defn- call
   "Makes a request; returns `{:status :body}` with the body parsed."
   [method path & {:keys [body headers]}]
@@ -343,3 +354,51 @@
                          (< n 20) (recur (inc n)))))]
           (is (= "t-4" (get-in (json/read-value data json/keyword-keys-object-mapper) [:entity :code]))))
         (.cancel response true)))))
+
+(defn- rpc
+  "One MCP JSON-RPC call. Returns the result, or the error."
+  [id method params]
+  (let [{:keys [status body]} (call "POST" "/mcp"
+                                    :body {:jsonrpc "2.0" :id id :method method :params params})]
+    (is (= 200 status))
+    (or (:result body) (:error body))))
+
+(defn- tool
+  "Calls an MCP tool. Returns `[error? value]` with the tool's JSON text parsed."
+  [tool-name args]
+  (let [{:keys [content isError]} (rpc 1 "tools/call" {:name tool-name :arguments args})]
+    [(boolean isError) (json/read-value (:text (first content)) json/keyword-keys-object-mapper)]))
+
+(deftest mcp-session
+  (testing "the handshake (ADR 0011)"
+    (is (string? (:protocolVersion (rpc 1 "initialize" {:protocolVersion "2025-06-18" :capabilities {}
+                                                        :clientInfo {:name "test" :version "0"}}))))
+    (is (= 202 (:status (call-raw-post "/mcp" {:jsonrpc "2.0" :method "notifications/initialized"})))))
+
+  (testing "a fixed set of generic tools, and the skills as a resource"
+    (is (every? (set (map :name (:tools (rpc 2 "tools/list" {})))) ["create" "transition" "batch" "history"]))
+    (is (re-find #"Modelling" (get-in (rpc 3 "resources/read" {:uri "circus://skills/modelling"})
+                                      [:contents 0 :text]))))
+
+  (testing "an agent defines a type and uses it, through the same rules"
+    (is (= [false "note"]
+           (update (tool "create" {:type "entity"
+                                   :body {:name "note"
+                                          :definition {:name "note"
+                                                       :attributes {:text {:type "string" :required true}}
+                                                       :machines {:status {:inline true :initial "draft"
+                                                                           :states ["draft" "final"]
+                                                                           :transitions
+                                                                           {:finalise {:from ["draft"]
+                                                                                       :to "final"}}}}}}})
+                   1 :name)))
+    (is (some #{"circus://types/note"} (map :uri (:resources (rpc 4 "resources/list" {})))))
+    (let [[_ {:keys [id]}] (tool "create" {:type "note" :body {:text "hello"}})]
+      (is (= [false "final"] (update (tool "transition" {:type "note" :id id :field "status"
+                                                         :transition "finalise"})
+                                     1 (comp :state :status))))
+      (let [[error? problem] (tool "transition" {:type "note" :id id :field "status" :transition "finalise"})]
+        (is error? "a refused write is a tool error, with the reason")
+        (is (re-find #"cannot leave final" (:title problem))))
+      (is (= ["mcp" "mcp"]
+             (map (comp :actor :provenance) (second (tool "history" {:type "note" :id id}))))))))

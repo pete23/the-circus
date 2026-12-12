@@ -11,6 +11,7 @@
             [reitit.ring :as ring]
             [the-circus.compile :as compile]
             [the-circus.feed :as feed]
+            [the-circus.mcp :as mcp]
             [the-circus.ops :as ops]
             [the-circus.registry :as registry]
             [the-circus.resolve :as resolve]
@@ -138,6 +139,20 @@
     (json-response 200 {:tx-id (:tx-id (first results))
                         :dry-run (boolean (:dry-run (first results)))
                         :results (mapv render results)})))
+
+(defn- mcp-route
+  "MCP's HTTP transport: one JSON-RPC message (or an array of them) per POST, answered
+  as JSON. There is no server-initiated stream."
+  [deps request]
+  (let [actor (get-in request [:headers "circus-actor"] "mcp")
+        message (try (json/read-value (:body request) mapper)
+                     (catch Exception _ (throw (ex-info "the body is not JSON" {:type ::bad-request}))))
+        responses (if (sequential? message)
+                    (keep #(mcp/handle deps actor %) message)
+                    (mcp/handle deps actor message))]
+    (if (or (nil? responses) (and (sequential? responses) (empty? responses)))
+      {:status 202 :body ""}
+      {:status 200 :headers {"content-type" "application/json"} :body (mcp/encode responses)})))
 
 (defn- list-entities
   [{:keys [node registry]} request type-name]
@@ -286,6 +301,8 @@
      (definition-routes "/m" "entity")
      (definition-routes "/s" "machine")
      [["/batch" {:post #(batch deps %)}]
+      ["/mcp" {:post #(mcp-route deps %)
+               :get (fn [_] (problem 405 "no server-initiated stream; POST JSON-RPC" {}))}]
       ["/e/:type" {:get #(list-entities deps % (get-in % [p :type]))
                    :post #(write deps % :create (get-in % [p :type]))}]
       ["/history" {:get #(global-feed deps %)}]
