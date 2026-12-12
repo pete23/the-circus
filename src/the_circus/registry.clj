@@ -37,12 +37,13 @@
   [node]
   (xtdb/q-table node (table entity-type-id) "SELECT * FROM {table}"))
 
-(defn- load-state
-  [node]
+(defn- state
+  "Registry state from the rows of the `entity` and `machine` tables."
+  [entity-rows machine-rows]
   (let [machines (into {"active-retired" {:id active-retired-id
                                           :definition mm/active-retired
                                           :state "active"}}
-                       (for [{:keys [xt/id name definition] :as row} (machine-rows node)]
+                       (for [{:keys [xt/id name definition] :as row} machine-rows]
                          [name {:id id :definition definition :state (:status/state row)}]))
         machine-defs (update-vals machines :definition)
         compile-type (fn [id name definition state]
@@ -52,7 +53,7 @@
         builtins (for [[name id] builtin-type-ids]
                    [name (compile-type id name (get-in mm/bootstrap [:types name]) "active")])
         types (into {}
-                    (concat (for [{:keys [xt/id name definition] :as row} (entity-rows node)
+                    (concat (for [{:keys [xt/id name definition] :as row} entity-rows
                                   :when (not (contains? builtin-type-ids name))]
                               [name (compile-type id name definition (:status/state row))])
                             builtins))]
@@ -61,7 +62,19 @@
 (defn reload!
   "Reloads every definition from `node`. Returns the new state."
   [registry node]
-  (reset! registry (load-state node)))
+  (reset! registry (state (entity-rows node) (machine-rows node))))
+
+(defn definition-rows
+  "Current rows of the `entity` and `machine` tables in `node`, as
+  `{:entity-rows :machine-rows}`."
+  [node]
+  {:entity-rows (entity-rows node) :machine-rows (machine-rows node)})
+
+(defn speculative
+  "A registry as it would be with these definition rows: for checking later operations
+  of a batch against definitions created or changed earlier in it (ADR 0017)."
+  [{:keys [entity-rows machine-rows]}]
+  (atom (state entity-rows machine-rows)))
 
 (defn compiled-type
   "The compiled type called `type-name`, or nil."

@@ -115,6 +115,24 @@
     (json-response (if (and (= :create op) (not (:dry-run result))) 201 200)
                    (cond-> (render result) (:dry-run result) (assoc :dry-run true)))))
 
+(defn- batch
+  [{:keys [writer]} request]
+  (let [{:keys [ops]} (body request)
+        keywordise #(cond-> % (string? %) keyword)
+        results (writer/write-batch!
+                 writer
+                 {:ops (for [op ops]
+                         (-> op
+                             (update :op keywordise)
+                             (cond-> (:field op) (update :field keywordise)
+                                     (:transition op) (update :transition keywordise))))
+                  :dry-run? (= "true" (:dry-run (query-params request)))
+                  :provenance (provenance request)
+                  :breaking? (= "acknowledged" (get-in request [:headers "circus-breaking"]))})]
+    (json-response 200 {:tx-id (:tx-id (first results))
+                        :dry-run (boolean (:dry-run (first results)))
+                        :results (mapv render results)})))
+
 (defn- list-entities
   [{:keys [node registry]} request type-name]
   (let [c (compiled registry type-name)]
@@ -160,7 +178,8 @@
     (concat
      (definition-routes "/m" "entity")
      (definition-routes "/s" "machine")
-     [["/e/:type" {:get #(list-entities deps % (get-in % [p :type]))
+     [["/batch" {:post #(batch deps %)}]
+      ["/e/:type" {:get #(list-entities deps % (get-in % [p :type]))
                    :post #(write deps % :create (get-in % [p :type]))}]
       ["/e/:type/:id" {:get #(read-entity deps % (get-in % [p :type]) (get-in % [p :id]))
                        :patch #(write deps % :update (get-in % [p :type]) :id (get-in % [p :id]))}]
@@ -184,7 +203,8 @@
 
 (defmethod ig/init-key ::server [_ {:keys [port] :as deps}]
   {:server (http-kit/run-server (handler (dissoc deps :port))
-                                {:port port :legacy-return-value? false})})
+                                ;; The batch safety limit (ADR 0017).
+                                {:port port :legacy-return-value? false :max-body (* 100 1024 1024)})})
 
 (defmethod ig/halt-key! ::server [_ {:keys [server]}]
   @(http-kit/server-stop! server))

@@ -281,7 +281,7 @@ GET    /s/{machine}/history               definition versions
 
 ### Batch (ADR 0017)
 
-`POST /batch` takes an ordered list of operations (create, update, transition) across any entity types, including `entity` itself, so mutually referencing definitions can be created together. A create may declare a temporary ID (`"$id": "c1"`) that later operations in the same batch reference. Every operation is validated against the current definitions before anything is submitted, then the whole batch is written in one XTDB transaction. It cannot half-apply. There is no cap on the number of operations; a safety limit of 100 MB compressed applies to the payload, to be revisited once we see what XTDB tolerates.
+`POST /batch` takes `{"ops": [...]}`, an ordered list of operations (create, update, transition) across any entity types, including `entity` itself, so mutually referencing definitions can be created together. A create may declare a temporary ID (`"$id": "c1"`); later operations write `"$c1"` wherever a UUID is expected. Each operation is checked against the database as the batch has changed it so far. An entity may appear at most once in a batch. A single write is a batch of one. Every operation is validated against the current definitions before anything is submitted, then the whole batch is written in one XTDB transaction. It cannot half-apply. There is no cap on the number of operations; a safety limit of 100 MB compressed applies to the payload, to be revisited once we see what XTDB tolerates.
 
 ### Queries (ADR 0016)
 

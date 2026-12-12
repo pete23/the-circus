@@ -10,6 +10,13 @@ The data API is one entity per call. Business operations span types ("accept off
 
 There is no cap on the number of operations. A safety limit of 100 MB compressed applies to the payload, to be revisited once we see what XTDB tolerates. Large batches are for authorised callers once privilege exists.
 
+Learned building it (2026-12-12):
+- Each operation is checked against the database as the batch has changed it so far, including definitions created earlier in the batch. A definition may also refer to any type the batch creates, wherever it appears: checking strictly in order would make mutually referencing types impossible to create.
+- A create declares `"$id": "t"`; later operations write `"$t"` anywhere a UUID is expected.
+- An entity may appear at most once in a batch, so each version in the history is exactly one operation (0024). Create-then-transition in one batch is refused.
+- A single write is a batch of one: there is one write path.
+- The 100 MB limit is on the request body as received; compressed bodies are not handled yet.
+
 ## Consequences
 - XTDB's multi-table transactions do the heavy lifting.
 - A second write shape for generators (OpenAPI, MCP) to support.

@@ -213,3 +213,48 @@
                                  :body {:attributes {:note {:type "string" :required true :default "none"}}})]
         (is (= 1 (:migrated body))))
       (is (= "none" (get-in (call "GET" (str "/e/opening/" id)) [:body :approval :note]))))))
+
+(deftest batches
+  (testing "mutually referencing types, and entities that refer to each other, in one batch (ADR 0017)"
+    (let [{:keys [status body]}
+          (call "POST" "/batch"
+                :body {:ops [{:op "create" :type "entity"
+                              :body {:name "team"
+                                     :definition {:name "team"
+                                                  :attributes {:title {:type "string" :required true}}
+                                                  :references {:lead {:type "person" :cardinality "one"
+                                                                      :ownership "associated"}}}}}
+                             {:op "create" :type "entity"
+                              :body {:name "person"
+                                     :definition {:name "person"
+                                                  :attributes {:handle {:type "string" :required true}}
+                                                  :references {:team {:type "team" :cardinality "one"
+                                                                      :ownership "associated"
+                                                                      :required true}}}}}
+                             {:op "create" :type "team" :$id "t" :body {:title "platform"}}
+                             {:op "create" :type "person" :$id "p" :body {:handle "ada" :team "$t"}}]})
+          [_ _ team person] (:results body)]
+      (is (= 200 status))
+      (is (= (:id team) (:team person)) "a temporary ID resolves to the minted UUID")
+      (is (= [(:tx-id body)] (map :tx-id (:body (call "GET" (str "/e/person/" (:id person) "/history")))))
+          "the whole batch is one transaction")))
+
+  (testing "all or nothing: one bad operation and nothing is written"
+    (let [{:keys [status]} (call "POST" "/batch"
+                                 :body {:ops [{:op "create" :type "team" :body {:title "data"}}
+                                              {:op "create" :type "person"
+                                               :body {:handle "bob" :team (str (random-uuid))}}]})]
+      (is (= 422 status) "a reference to nothing is refused")
+      (is (not-any? #(= "data" (:title %)) (:body (call "GET" "/e/team"))))))
+
+  (testing "an entity appears at most once in a batch, so each version is one operation"
+    (is (= 422 (:status (call "POST" "/batch"
+                              :body {:ops [{:op "create" :type "team" :$id "x" :body {:title "x"}}
+                                           {:op "update" :type "team" :id "$x" :body {:title "y"}}]})))))
+
+  (testing "dry run"
+    (let [{:keys [status body]} (call "POST" "/batch?dry-run=true"
+                                      :body {:ops [{:op "create" :type "team" :body {:title "ghost"}}]})]
+      (is (= 200 status))
+      (is (:dry-run body))
+      (is (not-any? #(= "ghost" (:title %)) (:body (call "GET" "/e/team")))))))
