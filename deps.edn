@@ -7,7 +7,8 @@
         metosin/malli {:mvn/version "0.20.4"}
         metosin/jsonista {:mvn/version "1.0.2"}
         metosin/reitit {:mvn/version "0.11.0"}
-        http-kit/http-kit {:mvn/version "2.9.0"}}
+        http-kit/http-kit {:mvn/version "2.9.0"}
+        com.dashjoin/jsonata {:mvn/version "0.9.11"}}
 
  ;; XTDB uses Apache Arrow, which needs these on any recent JDK.
  :aliases {:jvm {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"

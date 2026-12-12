@@ -199,10 +199,11 @@ Additive changes may write data in one case: a new required field with a default
 
 Examples: renaming or removing a field; narrowing a type or constraint; removing a state or transition; adding a guard; retiring the type.
 
-- The request must include a **reason** and a **caller flag** (`Circus-Breaking: acknowledged` header), both recorded with the transaction. This is the first privilege gate, before identity exists.
+- The body is `{"patch": <merge patch of the definition>, "transform": <JSONata>, "state-mappings": {field: {old: new}}, "confirm": <token>}`.
+- The request must include a **reason** (`Circus-Reason`) and a **caller flag** (`Circus-Breaking: acknowledged`), both recorded with the transaction. This is the first privilege gate, before identity exists.
 - It may include a **JSONata transformation** from old entity shape to new.
 - **Removing a machine state requires a state mapping** (old state → new state) in the change. This is checked up front, so a machine change can never leave an entity in a state that no longer exists.
-- A **dry run** is required first (`?dry-run=true`, available on every write but mandatory here): apply the transformation (if any) to every current and future-valid version of every entity of that type, then validate against the new definition. The response reports how many entities were checked, fixed and left invalid, with sample failures, and a confirmation token.
+- A **dry run** is required first: a request without `confirm` is always a dry run. apply the transformation (if any) to every current and future-valid version of every entity of that type, then validate against the new definition. The response reports how many entities were checked, fixed and left invalid, with sample failures, and a confirmation token.
 - The caller can then confirm with the token. On confirmation the definition change and all transformed entities are written in one transaction.
 - History is not rewritten: past versions remain valid under the definition in force at their valid time.
 - Entities still invalid after the change go onto a **worklist** (`GET /e/{type}/non-conforming`).

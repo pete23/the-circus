@@ -193,6 +193,18 @@
       (is (= "paused" (get-in (call "POST" (str "/e/opening/" id "/t/status/pause"))
                               [:body :status :state]))))
 
+    (testing "removing a state needs a mapping for the entities in it (ADR 0005)"
+      (let [breaking {"circus-breaking" "acknowledged" "circus-reason" "no more pausing"}
+            change {:patch {:machines {:status {:states ["draft" "open" "closed"]
+                                                :transitions {:pause nil}}}}}]
+        (is (= 422 (:status (call "POST" "/m/opening/breaking-changes" :body change :headers breaking))))
+        (let [change (assoc change :state-mappings {:status {:paused "open"}})
+              dry (:body (call "POST" "/m/opening/breaking-changes" :body change :headers breaking))]
+          (is (= 1 (:migrated dry)))
+          (is (= 200 (:status (call "POST" "/m/opening/breaking-changes"
+                                    :body (assoc change :confirm (:token dry)) :headers breaking))))
+          (is (= "open" (get-in (call "GET" (str "/e/opening/" id)) [:body :status :state]))))))
+
     (testing "a breaking change is refused at PATCH, with the reasons"
       (let [{:keys [status body]} (call "PATCH" "/m/opening" :body {:attributes {:location nil}})]
         (is (= 409 status))

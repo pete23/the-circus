@@ -66,6 +66,13 @@
     (invalid "machine instances change only through transitions" {:fields (vec fields)}))
   (validated compiled (merge-patch current body)))
 
+(defn repair
+  "Returns `current` with merge patch `body` applied, machine instances included: the
+  one way to fix an entity a breaking change left invalid (ADR 0005). The result must be
+  valid. Throws `::invalid`."
+  [compiled current body]
+  (validated compiled (merge-patch current body)))
+
 (defn- new-defaults
   "Defaults of attributes in `new-attributes` that are not in `old-attributes`."
   [old-attributes new-attributes]

@@ -13,8 +13,9 @@
             [the-circus.ops :as ops]
             [the-circus.registry :as registry]
             [the-circus.resolve :as resolve]
+            [the-circus.transform :as transform]
             [the-circus.xtdb :as xtdb])
-  (:import [java.security SecureRandom]
+  (:import [java.security MessageDigest SecureRandom]
            [java.time Instant]
            [java.util UUID]))
 
@@ -229,7 +230,79 @@
     :create (ops/create compiled body)
     :update (ops/update-entity compiled current body)
     :transition (ops/transition compiled current field transition body)
+    :repair (ops/repair compiled current body)
     (fail ::ops/invalid (str "unknown op " op))))
+
+(defn- token
+  "Identifies a breaking change against the definition it was dry-run on."
+  [& parts]
+  (let [digest (.digest (MessageDigest/getInstance "SHA-256") (.getBytes (pr-str parts) "UTF-8"))]
+    (apply str (map #(format "%02x" %) (take 16 digest)))))
+
+(defn- state-mappings
+  "For each `[old new]` pair, field → {old state → new state}. Every state a change
+  removes must be mapped, to a state that exists (ADR 0005)."
+  [pairs requested]
+  (into {}
+        (for [[old new] pairs
+              [field machine] (:machines new)
+              :let [old-machine (get-in old [:machines field])
+                    removed (remove (set (:states machine)) (:states old-machine))
+                    mapping (update-keys (get requested field {}) name)]
+              :when old-machine]
+          (do (when-let [missing (seq (remove (set (keys mapping)) removed))]
+                (fail ::ops/invalid (str "removed states need a mapping: " (name field) " " (vec missing))
+                      {:field field :missing (vec missing)}))
+              (when-let [bad (seq (remove (set (:states machine)) (vals mapping)))]
+                (fail ::ops/invalid (str "states mapped to do not exist: " (vec bad)) {:field field}))
+              [field mapping]))))
+
+(defn- breaking-change!
+  "API B (ADR 0005, 0006): applies merge patch `:patch` to a definition, runs the
+  optional JSONata `:transform` and the `:state-mappings` over every current entity it
+  reaches, and stages the definition and every entity that changed. Without a matching
+  `:confirm` token it is a dry run that returns the token."
+  [ctx type-name compiled id current {:keys [body breaking? reason]}]
+  (when-not (and breaking? reason)
+    (fail ::breaking-not-acknowledged
+          "a breaking change needs a reason and Circus-Breaking: acknowledged"))
+  (let [entity (ops/update-entity compiled current {:definition (:patch body)})
+        _ (check-definition! ctx compiled :update nil entity true)
+        {:keys [findings pairs]} (affected-types (reg ctx) type-name current entity)
+        _ (when (and (= "machine" type-name) (> (count pairs) 1))
+            (fail ::ops/invalid (str "a breaking change to a machine attached to more than one type: "
+                                     "fork it under a new name (ADR 0025)")))
+        mappings (state-mappings pairs (if (= "machine" type-name)
+                                         {(ffirst (:machines (second (first pairs)))) (:state-mapping body)}
+                                         (:state-mappings body)))
+        transform (some-> (:transform body) transform/compile-expression)
+        outcomes (vec (for [[old new] pairs
+                            row (view-rows ctx old {})
+                            :let [{eid :id e :entity} (ops/->entity old row)
+                                  t (cond-> e transform transform)
+                                  t (reduce-kv (fn [t field m] (update-in t [field :state] #(get m % %)))
+                                               t mappings)
+                                  migrated (compile/decode new (ops/materialise old new t))]]
+                        {:table (:table new) :new new :id eid :entity migrated
+                         :changed? (not= migrated e)
+                         :problems (compile/problems new migrated)}))
+        expected (token (:name current) (:definition current) (dissoc body :confirm))
+        result {:id id :entity entity
+                :changes (vec findings)
+                :checked (count outcomes)
+                :migrated (count (filter :changed? outcomes))
+                :non-conforming (count (filter :problems outcomes))
+                :samples (vec (take 5 (for [o outcomes :when (:problems o)] (select-keys o [:id :problems]))))
+                :token expected}]
+    (when (and (:confirm body) (not= expected (:confirm body)))
+      (fail ::stale-dry-run
+            "the definition changed since the dry run, or the request differs: dry-run again"))
+    (when-not (:confirm body) (vreset! (:dry-run ctx) true))
+    (stage! ctx (:table compiled) (ops/->row compiled id entity :break nil))
+    (doseq [{:keys [table new id entity changed?]} outcomes :when changed?]
+      (stage! ctx table (ops/->row new id entity :migrate nil)))
+    (refresh-registry! ctx)
+    result))
 
 (defn- with-temps
   "`request` with every string naming a temporary ID (`\"$c1\"`) replaced by its UUID."
@@ -237,25 +310,11 @@
   (let [temps @(:temps ctx)]
     (walk/postwalk #(if (and (string? %) (contains? temps %)) (get temps %) %) request)))
 
-(defn- apply-op!
-  "Validates one operation against the batch's view and stages its rows. Returns its
-  result."
-  [ctx breaking? request]
-  (let [{:keys [type op id transition] :as request} (with-temps ctx request)
-        compiled (or (registry/compiled-type (reg ctx) type)
-                     (fail ::resolve/not-found (str "no entity type " type)))
-        _ (when (= "retired" (:state compiled))
-            (fail ::frozen (str type " is retired")))
-        id (if (= :create op) (uuid-v7) (view-id ctx compiled id))
-        _ (when-let [temp (:$id request)] (vswap! (:temps ctx) assoc (str "$" temp) id))
-        current (when-not (= :create op)
-                  (or (:entity (view-entity ctx compiled id))
-                      (fail ::resolve/not-found (str "no " type " " id))))
-        _ (when (and (:builtin? compiled)
-                     (= "retired" (get-in current [:status :state]))
-                     (not= :revive transition))
-            (fail ::frozen "a retired definition can only be revived"))
-        _ (when (= :transition op)
+(defn- apply-entity-op!
+  "Create, update, transition or repair of one entity: guards, validation, uniqueness,
+  references, then stage it (and, for a definition, the entities it migrates)."
+  [ctx compiled id current {:keys [type op transition] :as request} breaking?]
+  (let [_ (when (= :transition op)
             (check-guards! ctx compiled id current (:field request) transition))
         entity (next-entity compiled current request)]
     (check-definition! ctx compiled op transition entity breaking?)
@@ -271,6 +330,40 @@
       (cond-> {:id id :entity entity}
         changes (assoc :changes changes :migrated (count rows))))))
 
+(defn- apply-op!
+  "Validates one operation against the batch's view and stages its rows. Returns its
+  result."
+  [ctx {:keys [breaking? provenance]} request]
+  (let [{:keys [type op id transition] :as request} (with-temps ctx request)
+        compiled (or (registry/compiled-type (reg ctx) type)
+                     (fail ::resolve/not-found (str "no entity type " type)))
+        _ (when (= "retired" (:state compiled))
+            (fail ::frozen (str type " is retired")))
+        id (if (= :create op) (uuid-v7) (view-id ctx compiled id))
+        _ (when-let [temp (:$id request)] (vswap! (:temps ctx) assoc (str "$" temp) id))
+        current (when-not (= :create op)
+                  (or (:entity (view-entity ctx compiled id))
+                      (fail ::resolve/not-found (str "no " type " " id))))
+        _ (when (and (:builtin? compiled)
+                     (= "retired" (get-in current [:status :state]))
+                     (not= :revive transition))
+            (fail ::frozen "a retired definition can only be revived"))
+        non-conforming? (and current (not (:builtin? compiled)) (compile/problems compiled current))
+        _ (case op
+            (:update :transition) (when non-conforming?
+                                    (fail ::non-conforming
+                                          "this entity does not conform after a breaking change: repair it"
+                                          {:problems non-conforming?}))
+            :repair (when-not non-conforming?
+                      (fail ::ops/invalid "only an entity that does not conform can be repaired"))
+            nil)]
+    (if (= :break op)
+      (if (:builtin? compiled)
+        (breaking-change! ctx type compiled id current {:body (:body request) :breaking? breaking?
+                                                        :reason (:reason provenance)})
+        (fail ::ops/invalid "breaking changes are made to definitions"))
+      (apply-entity-op! ctx compiled id current request breaking?))))
+
 (defn- write-locked
   [{:keys [node registry]} {:keys [ops dry-run? provenance breaking?]}]
   (let [ctx {:node node
@@ -279,12 +372,13 @@
              :registry-view (atom @registry)
              :pending (volatile! {:order [] :rows {}})
              :temps (volatile! {})
+             :dry-run (volatile! false)
              :batch-types (set (for [{:keys [type op body]} ops
                                      :when (and (= "entity" type) (= :create op))]
                                  (:name body)))}
-        results (mapv #(apply-op! ctx breaking? %) ops)
+        results (mapv #(apply-op! ctx {:breaking? breaking? :provenance provenance} %) ops)
         {:keys [order rows]} @(:pending ctx)]
-    (if dry-run?
+    (if (or dry-run? @(:dry-run ctx))
       (mapv #(assoc % :dry-run true) results)
       (let [tx (xtdb/execute-tx node
                                 (for [[table :as k] order] [:put-docs table (get rows k)])

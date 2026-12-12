@@ -177,6 +177,50 @@
                                                            :required true :default "inbound"}}}))))
       (is (= "inbound" (:source (ok "GET" "/e/candidate/ada")))))
 
+    (testing "4. a breaking change with a transformation: split the candidate's name (ADR 0005, 0006)"
+      (let [before-split (str (Instant/now))
+            change {:patch {:attributes {:name nil
+                                         :given-name {:type "string" :required true :sensitive true}
+                                         :family-name {:type "string" :required true :sensitive true}}}
+                    :transform (str "$ ~> |$|{\"given-name\": $substringBefore(name, \" \"), "
+                                    "\"family-name\": $substringAfter(name, \" \")}, [\"name\"]|")}
+            breaking {"circus-breaking" "acknowledged" "circus-reason" "split names for payroll"}]
+        (is (= 428 (:status (call "POST" "/m/candidate/breaking-changes" :body change)))
+            "a breaking change needs a reason and the header")
+        (is (= 409 (:status (call "PATCH" "/m/candidate" :body (:patch change))))
+            "and it cannot go through PATCH")
+        (let [dry (ok "POST" "/m/candidate/breaking-changes" :body change :headers breaking)]
+          (is (= {:checked 2 :migrated 2 :non-conforming 0}
+                 (select-keys dry [:checked :migrated :non-conforming])))
+          (is (= "Ada L" (:name (ok "GET" "/e/candidate/ada"))) "the dry run wrote nothing")
+          (is (= 409 (:status (call "POST" "/m/candidate/breaking-changes"
+                                    :body (assoc change :confirm "not-the-token") :headers breaking))))
+          (ok "POST" "/m/candidate/breaking-changes"
+              :body (assoc change :confirm (:token dry)) :headers breaking))
+        (let [ada-now (ok "GET" "/e/candidate/ada")]
+          (is (= ["Ada" "L"] [(:given-name ada-now) (:family-name ada-now)]))
+          (is (not (contains? ada-now :name))))
+        (is (= "Ada L" (:name (ok "GET" (str "/e/candidate/ada?valid-at=" before-split))))
+            "history is not rewritten")
+        (is (= "split names for payroll"
+               (get-in (last (ok "GET" "/e/candidate/ada/history")) [:provenance :reason])))))
+
+    (testing "5. a breaking change that leaves data invalid: offers now need right-to-work checks"
+      (let [breaking {"circus-breaking" "acknowledged" "circus-reason" "new compliance rule"}
+            change {:patch {:attributes {:right-to-work {:type "boolean" :required true}}}}
+            dry (ok "POST" "/m/offer/breaking-changes" :body change :headers breaking)]
+        (is (= 1 (:non-conforming dry)))
+        (ok "POST" "/m/offer/breaking-changes" :body (assoc change :confirm (:token dry)) :headers breaking)
+        (let [[{offer-id :id}] (ok "GET" "/e/offer/non-conforming")]
+          (is offer-id "the offer is on the worklist")
+          (is (= 409 (:status (call "PATCH" (str "/e/offer/" offer-id) :body {:right-to-work true})))
+              "an invalid entity is fixed by repair, not by an ordinary update")
+          (ok "POST" (str "/e/offer/" offer-id "/repair") :body {:right-to-work true})
+          (is (empty? (ok "GET" "/e/offer/non-conforming")))
+          (is (= "repair" (:op (last (ok "GET" (str "/e/offer/" offer-id "/history"))))))
+          (is (= 422 (:status (call "POST" (str "/e/offer/" offer-id "/repair") :body {})))
+              "only a non-conforming entity can be repaired"))))
+
     (testing "6. time travel: the pipeline as it was before the offer"
       (is (= "interviewing" (get-in (ok "GET" (str "/e/application/" a1 "?valid-at=" @before-offer))
                                     [:status :state])))

@@ -16,6 +16,12 @@ A change is **additive** if it cannot fail and cannot change the meaning of any 
 - History is not rewritten; past versions stay valid under the definition in force at their valid time.
 - v0 changes touch one entity type at a time.
 
+As built (2026-12-12):
+- `POST /m/{type}/breaking-changes` (and `/s/{machine}/…`) takes `{"patch", "transform", "state-mappings", "confirm"}`. Without `confirm` it is a dry run returning counts (`checked`, `migrated`, `non-conforming`), up to five sample failures and a `token`. Sending the same request with `"confirm": token` applies it; a token that no longer matches the definition or the request is refused with 409.
+- The definition version is recorded with `circus/op` `break`; the reason travels as provenance.
+- The worklist (`GET /e/{type}/non-conforming`) is computed on read by validating current entities against the current definition. Nothing is stored for it.
+- `POST /e/{type}/{id}/repair` takes a merge patch that may touch machine instances; it is refused on an entity that already conforms.
+
 ## Consequences
 - We must classify changes reliably and reject ones sent to the wrong API.
 - Breaking changes are searchable, alertable and, later, privileged by path.

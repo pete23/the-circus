@@ -9,10 +9,12 @@
             [jsonista.core :as json]
             [org.httpkit.server :as http-kit]
             [reitit.ring :as ring]
+            [the-circus.compile :as compile]
             [the-circus.feed :as feed]
             [the-circus.ops :as ops]
             [the-circus.registry :as registry]
             [the-circus.resolve :as resolve]
+            [the-circus.transform :as transform]
             [the-circus.writer :as writer])
   (:import [java.net URLDecoder]
            [java.nio.charset StandardCharsets]
@@ -39,6 +41,9 @@
    ::writer/frozen 409
    ::writer/breaking-change 409
    ::writer/guard-failed 409
+   ::writer/non-conforming 409
+   ::writer/stale-dry-run 409
+   ::transform/invalid 422
    ::writer/breaking-not-acknowledged 428
    ::writer/not-implemented 501
    ::bad-request 400})
@@ -99,9 +104,9 @@
       (throw (ex-info (str "no entity type " type-name) {:type ::resolve/not-found}))))
 
 (defn- render
-  [{:keys [id entity changes migrated]}]
-  (cond-> (assoc entity :id id)
-    changes (assoc :changes changes :migrated migrated)))
+  [{:keys [id entity] :as result}]
+  (merge (assoc entity :id id)
+         (select-keys result [:changes :migrated :checked :non-conforming :samples :token])))
 
 (defn- write
   [{:keys [writer]} request op type-name & {:as more}]
@@ -140,6 +145,17 @@
     (json-response 200 (for [row (resolve/rows node c {} {:valid-at (valid-at request)})]
                          (render (ops/->entity c row))))))
 
+(defn- non-conforming
+  "The worklist after a breaking change: every current entity of the type that does not
+  conform to its definition, with why. Computed on read; nothing is stored (ADR 0024)."
+  [{:keys [node registry]} type-name]
+  (let [c (compiled registry type-name)]
+    (json-response 200 (for [row (resolve/rows node c {} {})
+                             :let [{:keys [id entity]} (ops/->entity c row)
+                                   problems (compile/problems c entity)]
+                             :when problems]
+                         {:id id :problems problems}))))
+
 (defn- read-entity
   [{:keys [node registry]} request type-name segment]
   (let [c (compiled registry type-name)
@@ -174,6 +190,9 @@
                                    :patch #(write deps % :update type-name
                                                   :id (get-in % [p :name]) :body {:definition (body %)})}]
            [(str prefix "/:name/history") {:get #(history deps type-name (get-in % [p :name]))}]
+           ;; A dry run unless the body carries the token the dry run returned (ADR 0005).
+           [(str prefix "/:name/breaking-changes")
+            {:post #(write deps % :break type-name :id (get-in % [p :name]))}]
            [(str prefix "/:name/t/:field/:transition")
             {:post #(transition-route deps type-name (get-in % [p :name]) (p %) %)}]])]
     (concat
@@ -182,9 +201,11 @@
      [["/batch" {:post #(batch deps %)}]
       ["/e/:type" {:get #(list-entities deps % (get-in % [p :type]))
                    :post #(write deps % :create (get-in % [p :type]))}]
+      ["/e/:type/non-conforming" {:get #(non-conforming deps (get-in % [p :type]))}]
       ["/e/:type/:id" {:get #(read-entity deps % (get-in % [p :type]) (get-in % [p :id]))
                        :patch #(write deps % :update (get-in % [p :type]) :id (get-in % [p :id]))}]
       ["/e/:type/:id/history" {:get #(history deps (get-in % [p :type]) (get-in % [p :id]))}]
+      ["/e/:type/:id/repair" {:post #(write deps % :repair (get-in % [p :type]) :id (get-in % [p :id]))}]
       ["/e/:type/:id/t/:field/:transition"
        {:post #(transition-route deps (get-in % [p :type]) (get-in % [p :id]) (p %) %)}]])))
 
