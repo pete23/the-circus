@@ -67,13 +67,20 @@
       (fail ::resolve/not-found (str "nothing at " segment))))
 
 (defn- stage!
-  "Adds `row` to the batch. An entity may appear only once in a batch, so each version
-  in the history is one operation (ADR 0024)."
-  [ctx table row]
+  "Adds the full `row` of an entity of `compiled`'s type to the batch; it is split into
+  main and vault halves at commit. An entity may appear only once in a batch, so each
+  version in the history is one operation (ADR 0024)."
+  [ctx {:keys [table] :as compiled} row]
   (let [k [table (:xt/id row)]]
     (when (contains? (:rows @(:pending ctx)) k)
       (fail ::ops/invalid "an entity may appear only once in a batch" {:id (:xt/id row)}))
-    (vswap! (:pending ctx) #(-> % (update :order conj k) (assoc-in [:rows k] row)))))
+    (vswap! (:pending ctx) #(-> % (update :order conj k) (assoc-in [:rows k] row)
+                                (assoc-in [:types table] compiled)))))
+
+(defn- erased?
+  "True if this nested-form result of `ops/->entity` is of an erased entity."
+  [found]
+  (boolean (get-in found [:circus :erased])))
 
 (defn- refresh-registry!
   "After a definition is staged, later operations see it."
@@ -135,10 +142,7 @@
           :let [values (map doc ks)]
           :when (every? some? values)]
     ;; Unique at any instant of valid time: check current and future rows (ADR 0013).
-    (let [committed (->> (apply xtdb/q-table (:node ctx) table
-                                (str "SELECT _id FROM {table} FOR VALID_TIME FROM ? TO NULL WHERE "
-                                     (str/join " AND " (map #(str (resolve/column %) " = ?") ks)))
-                                (Instant/now) values)
+    (let [committed (->> (resolve/rows (:node ctx) compiled (zipmap ks values) {:from (Instant/now)})
                          (map :xt/id)
                          (remove #(pending? ctx table %)))
           staged (for [row (pending-rows ctx table)
@@ -177,7 +181,7 @@
   "`compiled` with a new `definition`, against `machine-defs`, keeping its identity."
   [compiled definition machine-defs]
   (merge (compile/compile-type definition machine-defs)
-         (select-keys compiled [:id :name :table :state :builtin?])))
+         (select-keys compiled [:id :name :table :vault :state :builtin?])))
 
 (defn- affected-types
   "For an update to the definition row `current` of built-in type `type-name`, becoming
@@ -208,12 +212,15 @@
   [ctx pairs]
   (vec (for [[old new] pairs
              row (view-rows ctx old {})
-             :let [{:keys [id entity]} (ops/->entity old row)
+             :let [{:keys [id entity] :as found} (ops/->entity old row)
                    migrated (ops/materialise old new entity)]
-             :when (not= migrated entity)]
+             ;; A change to which attributes are sensitive moves them to or from the vault,
+             ;; so every entity gets a new version. Erased entities are read-only.
+             :when (and (not (erased? found))
+                        (or (not= migrated entity) (not= (:sensitive old) (:sensitive new))))]
          (do (when-let [problems (compile/problems new migrated)]
                (fail ::ops/invalid "an additive change left an entity invalid" {:id id :problems problems}))
-             [(:table new) (ops/->row new id migrated :migrate nil)]))))
+             [new (ops/->row new id migrated :migrate nil)]))))
 
 (defn- definition-change
   "For an update to a definition: refuses a breaking change (ADR 0005), and returns the
@@ -280,13 +287,14 @@
         transform (some-> (:transform body) transform/compile-expression)
         outcomes (vec (for [[old new] pairs
                             row (view-rows ctx old {})
-                            :let [{eid :id e :entity} (ops/->entity old row)
-                                  t (cond-> e transform transform)
+                            :let [{eid :id e :entity :as found} (ops/->entity old row)]
+                            :when (not (erased? found))
+                            :let [t (cond-> e transform transform)
                                   t (reduce-kv (fn [t field m] (update-in t [field :state] #(get m % %)))
                                                t mappings)
                                   migrated (compile/decode new (ops/materialise old new t))]]
-                        {:table (:table new) :new new :id eid :entity migrated
-                         :changed? (not= migrated e)
+                        {:new new :id eid :entity migrated
+                         :changed? (or (not= migrated e) (not= (:sensitive old) (:sensitive new)))
                          :problems (compile/problems new migrated)}))
         expected (token (:name current) (:definition current) (dissoc body :confirm))
         result {:id id :entity entity
@@ -300,9 +308,9 @@
       (fail ::stale-dry-run
             "the definition changed since the dry run, or the request differs: dry-run again"))
     (when-not (:confirm body) (vreset! (:dry-run ctx) true))
-    (stage! ctx (:table compiled) (ops/->row compiled id entity :break nil))
-    (doseq [{:keys [table new id entity changed?]} outcomes :when changed?]
-      (stage! ctx table (ops/->row new id entity :migrate nil)))
+    (stage! ctx compiled (ops/->row compiled id entity :break nil))
+    (doseq [{:keys [new id entity changed?]} outcomes :when changed?]
+      (stage! ctx new (ops/->row new id entity :migrate nil)))
     (refresh-registry! ctx)
     result))
 
@@ -324,13 +332,29 @@
     (check-references! ctx compiled entity)
     (let [{:keys [changes rows]} (when (and (:builtin? compiled) (= :update op))
                                    (definition-change ctx type current entity))]
-      (stage! ctx (:table compiled)
+      (stage! ctx compiled
               (ops/->row compiled id entity op (when transition
                                                  (str (name (:field request)) "/" (name transition)))))
-      (doseq [[table row] rows] (stage! ctx table row))
+      (doseq [[c row] rows] (stage! ctx c row))
       (when (:builtin? compiled) (refresh-registry! ctx))
       (cond-> {:id id :entity entity}
         changes (assoc :changes changes :migrated (count rows))))))
+
+(defn- erase!
+  "Erases an entity's sensitive attributes: every version of its vault record, with XTDB
+  `ERASE`. The rest of its history is untouched. A new version with op `erase` records
+  that it happened, so erasure is itself in the history feed; the entity is read-only
+  from then on, since its required sensitive attributes are gone (ADR 0019)."
+  [ctx {:keys [vault sensitive] :as compiled} id current reason]
+  (when-not reason
+    (fail ::reason-required "erasure needs a reason (Circus-Reason)"))
+  (when (empty? sensitive)
+    (fail ::ops/invalid "this type has no sensitive attributes to erase"))
+  (let [kept (ops/without-keys compiled current sensitive)]
+    (vswap! (:pending ctx) update :erasures (fnil conj []) [vault id])
+    (stage! ctx compiled (assoc (ops/->row compiled id kept :erase nil)
+                                (keyword ops/system-namespace "erased") true))
+    {:id id :entity kept}))
 
 (defn- apply-op!
   "Validates one operation against the batch's view and stages its rows. Returns its
@@ -343,9 +367,12 @@
             (fail ::frozen (str type " is retired")))
         id (if (= :create op) (uuid-v7) (view-id ctx compiled id))
         _ (when-let [temp (:$id request)] (vswap! (:temps ctx) assoc (str "$" temp) id))
-        current (when-not (= :create op)
-                  (or (:entity (view-entity ctx compiled id))
-                      (fail ::resolve/not-found (str "no " type " " id))))
+        found (when-not (= :create op)
+                (or (view-entity ctx compiled id)
+                    (fail ::resolve/not-found (str "no " type " " id))))
+        current (:entity found)
+        _ (when (erased? found)
+            (fail ::erased "an erased entity is read-only"))
         _ (when (and (:builtin? compiled)
                      (= "retired" (get-in current [:status :state]))
                      (not= :revive transition))
@@ -359,11 +386,17 @@
             :repair (when-not non-conforming?
                       (fail ::ops/invalid "only an entity that does not conform can be repaired"))
             nil)]
-    (if (= :break op)
+    (cond
+      (= :erase op)
+      (erase! ctx compiled id current (:reason provenance))
+
+      (= :break op)
       (if (:builtin? compiled)
         (breaking-change! ctx type compiled id current {:body (:body request) :breaking? breaking?
                                                         :reason (:reason provenance)})
         (fail ::ops/invalid "breaking changes are made to definitions"))
+
+      :else
       (apply-entity-op! ctx compiled id current request breaking?))))
 
 (defn- write-locked
@@ -382,9 +415,16 @@
         {:keys [order rows]} @(:pending ctx)]
     (if (or dry-run? @(:dry-run ctx))
       (mapv #(assoc % :dry-run true) results)
-      (let [tx (xtdb/execute-tx node
-                                (for [[table :as k] order] [:put-docs table (get rows k)])
-                                (into {} (remove (comp nil? val)) provenance))]
+      (let [{:keys [types erasures]} @(:pending ctx)
+            tx-ops (concat
+                    (for [[vault id] erasures] [:erase-docs vault id])
+                    (mapcat (fn [[table :as k]]
+                              (let [compiled (get types table)
+                                    [main vault-row] (resolve/split-row compiled (get rows k))]
+                                (cond-> [[:put-docs table main]]
+                                  vault-row (conj [:put-docs (:vault compiled) vault-row]))))
+                            order))
+            tx (xtdb/execute-tx node tx-ops (into {} (remove (comp nil? val)) provenance))]
         (when (some #(#{(registry/table registry/entity-type-id) (registry/table registry/machine-type-id)}
                       (first %))
                     order)
@@ -403,8 +443,7 @@
                                   idempotency-key]))]
     (let [at (.toInstant ^java.time.ZonedDateTime system-time)]
       (vec (for [compiled (registry/compiled-types registry)
-                 row (xtdb/q-table node (:table compiled)
-                                   "SELECT * FROM {table} FOR ALL VALID_TIME WHERE _valid_from = ?" at)]
+                 row (resolve/rows node compiled {} {:all? true :sql "_valid_from = ?" :args [at]})]
              (assoc (select-keys (ops/->entity compiled row) [:id :entity]) :tx-id id :replayed true))))))
 
 (defn write-batch!

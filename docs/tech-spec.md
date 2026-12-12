@@ -327,7 +327,7 @@ GET /history?after={tx}&type=…            everything, filtered
 
 ## Erasure (ADR 0019)
 
-Attributes marked sensitive can be erased for an entity with XTDB `ERASE`, leaving the rest of its history intact. Erasure covers what we store. Values already delivered through the history feed, dry-run samples or exports are the recipient's obligation. Erasure is itself a change in the history feed, so readers can act on it. Because the feed renders from stored versions, replaying it after erasure simply lacks the field. (To verify: XTDB 2.x log retention, since the underlying log holds original transaction payloads.)
+XTDB's `ERASE` removes whole documents, so sensitive attributes live in a document of their own. Each type with sensitive attributes has a **vault** table keyed by entity ID; every write splits the row between the main table and the vault in the same transaction, and every read joins them (`the-circus.resolve`). `POST /e/{type}/{id}/erase` with a reason erases the vault record at every valid and system time, and writes one main version with op `erase`. The rest of the history, provenance included, is untouched; the erased entity is read-only. Values already delivered through the history feed, dry-run samples or exports are the recipient's obligation. (To verify: XTDB 2.x log retention, since the underlying log holds original transaction payloads.)
 
 ## Deployment (ADR 0014)
 

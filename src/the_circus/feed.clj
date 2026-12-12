@@ -5,6 +5,7 @@
   the cursor is the transaction ID: ask for changes `after` the last one you saw."
   (:require [clojure.string :as str]
             [the-circus.ops :as ops]
+            [the-circus.resolve :as resolve]
             [the-circus.xtdb :as xtdb])
   (:import [java.time ZonedDateTime]))
 
@@ -38,17 +39,10 @@
             :op op :transition transition :entity entity}
            (get txs valid-from))))
 
-(defn- versions
-  [node {:keys [table]} where & args]
-  (apply xtdb/q-table node table
-         (str "SELECT *, _valid_from, _valid_to FROM {table} FOR ALL VALID_TIME WHERE " where
-              " ORDER BY _valid_from")
-         args))
-
 (defn entity-history
   "Every version of entity `id`, oldest first, after transaction `after` if given."
   [node compiled id {:keys [after]}]
-  (let [rows (versions node compiled "_id = ?" id)
+  (let [rows (resolve/rows node compiled {:xt/id id} {:all? true})
         txs (transactions-at node (distinct (map (comp instant :xt/valid-from) rows)))]
     (cond->> (map #(change compiled txs %) rows)
       after (filter #(> (or (:tx-id %) -1) after)))))
@@ -67,7 +61,9 @@
             from (instant (:system-time (first txs)))
             to (instant (:system-time (last txs)))]
         {:changes (->> (for [compiled compiled-types
-                             row (versions node compiled "_valid_from >= ? AND _valid_from <= ?" from to)]
+                             row (resolve/rows node compiled {}
+                                               {:all? true :sql "_valid_from >= ? AND _valid_from <= ?"
+                                                :args [from to]})]
                          (change compiled by-time row))
                        (sort-by (juxt :tx-id :type #(str (:id %))))
                        vec)

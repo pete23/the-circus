@@ -5,19 +5,23 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [jsonista.core :as json]
             [the-circus.http :as http]
-            [the-circus.system :as system])
+            [the-circus.registry :as registry]
+            [the-circus.system :as system]
+            [the-circus.xtdb :as xtdb])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.time Instant]))
 
 (def ^:private ^:dynamic *base* nil)
+(def ^:private ^:dynamic *sys* nil)
 
 (use-fixtures :once
   (fn [run]
     (let [sys (system/start (system/config {:the-circus.xtdb/node {:dir nil}
                                             :the-circus.http/server {:port 0}}))]
       (try
-        (binding [*base* (str "http://localhost:" (http/port (:the-circus.http/server sys)))]
+        (binding [*base* (str "http://localhost:" (http/port (:the-circus.http/server sys)))
+                  *sys* sys]
           (run))
         (finally (system/stop sys))))))
 
@@ -220,6 +224,36 @@
           (is (= "repair" (:op (last (ok "GET" (str "/e/offer/" offer-id "/history"))))))
           (is (= 422 (:status (call "POST" (str "/e/offer/" offer-id "/repair") :body {})))
               "only a non-conforming entity can be repaired"))))
+
+    (testing "7. erasure: Ada's personal data goes, the pipeline's history stays (ADR 0019)"
+      (let [{:keys [node registry]} {:node (:the-circus.xtdb/node *sys*)
+                                     :registry (:the-circus.registry/registry *sys*)}
+            candidate (registry/compiled-type registry "candidate")
+            raw #(xtdb/q node [(str "SELECT * FROM " (name %)
+                                    " FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = ?")
+                               (parse-uuid (:id ada))])]
+        (testing "sensitive attributes were never in the main table"
+          (is (seq (raw (:table candidate))))
+          (is (not-any? #(contains? % :given-name) (raw (:table candidate))))
+          (is (some #(= "Ada" (:given-name %)) (raw (:vault candidate)))))
+        (is (= 428 (:status (call "POST" "/e/candidate/ada/erase"))) "erasure needs a reason")
+        (ok "POST" "/e/candidate/ada/erase" :headers {"circus-reason" "subject access request #42"})
+        (let [now (ok "GET" "/e/candidate/ada")
+              versions (ok "GET" "/e/candidate/ada/history")]
+          (is (= "ada" (:handle now)) "what is not sensitive stays")
+          (is (not-any? #(contains? (:entity %) :given-name) versions) "gone from every version")
+          (is (not-any? #(get-in % [:entity :email :address]) versions))
+          (is (= "inbound" (:source now)))
+          (is (= "erase" (:op (last versions))) "the erasure is itself in the history")
+          (is (= "subject access request #42" (get-in (last versions) [:provenance :reason]))))
+        (is (empty? (raw (:vault candidate))) "the vault record is gone, at every valid and system time")
+        (is (= 409 (:status (call "POST" "/e/candidate/ada/t/email/confirm"
+                                  :body {:confirmed-at "2026-12-12T10:00:00Z"})))
+            "an erased entity is read-only")
+        (is (= "Bob" (:given-name (ok "GET" "/e/candidate/bob"))) "other candidates are untouched")
+        (is (= (:id ada) (:candidate (ok "GET" (str "/e/application/" a1))))
+            "references to the erased candidate still resolve")
+        (is (empty? (ok "GET" "/e/candidate/non-conforming")) "an erased entity is not on the worklist")))
 
     (testing "6. time travel: the pipeline as it was before the offer"
       (is (= "interviewing" (get-in (ok "GET" (str "/e/application/" a1 "?valid-at=" @before-offer))

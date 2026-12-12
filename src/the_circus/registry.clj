@@ -25,6 +25,12 @@
   [type-id]
   (keyword (str "t_" (str/replace (str type-id) "-" ""))))
 
+(defn vault
+  "The XTDB table holding the sensitive attributes of entities of the type with
+  `type-id`, erasable without touching the rest of their history (ADR 0019)."
+  [type-id]
+  (keyword (str "v_" (str/replace (str type-id) "-" ""))))
+
 (def builtin-type-ids
   "Name → stable ID of the built-in types."
   {"entity" entity-type-id "machine" machine-type-id})
@@ -48,7 +54,7 @@
         machine-defs (update-vals machines :definition)
         compile-type (fn [id name definition state]
                        (assoc (compile/compile-type definition machine-defs)
-                              :id id :name name :table (table id) :state state
+                              :id id :name name :table (table id) :vault (vault id) :state state
                               :builtin? (contains? builtin-type-ids name)))
         builtins (for [[name id] builtin-type-ids]
                    [name (compile-type id name (get-in mm/bootstrap [:types name]) "active")])

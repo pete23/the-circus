@@ -38,6 +38,12 @@
    (for [[k narrower?] narrowing-bounds
          :when (narrower? (get old k) (get new k))]
      (finding (conj path k) true (str (name k) " is narrower")))
+   (when (and (:sensitive new) (not (:sensitive old)))
+     [(finding (conj path :sensitive) false
+               (str "now sensitive: kept in the vault from now on; earlier versions keep the value "
+                    "in the main history, beyond erasure"))])
+   (when (and (:sensitive old) (not (:sensitive new)))
+     [(finding (conj path :sensitive) false "no longer sensitive: no longer erasable")])
    (when (and (not= (:default old) (:default new)) (contains? new :default))
      [(finding (conj path :default) false "the default changed; it applies to future writes only")])))
 

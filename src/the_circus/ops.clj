@@ -137,6 +137,16 @@
                (keyword system-namespace "op") (name op))
         (cond-> transition-name (assoc (keyword system-namespace "transition") transition-name)))))
 
+(defn without-keys
+  "Nested-form `doc` without the attributes whose stored keys are in `ks`."
+  [{:keys [machines]} doc ks]
+  (reduce (fn [d k]
+            (if-let [ns (namespace k)]
+              (if (contains? machines (keyword ns)) (update d (keyword ns) dissoc (keyword (name k))) d)
+              (dissoc d k)))
+          doc
+          ks))
+
 (defn- normalise
   [v]
   (if (instance? ZonedDateTime v) (.toInstant ^ZonedDateTime v) v))

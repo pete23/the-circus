@@ -56,10 +56,21 @@
         (throw (ex-info (str "unknown machine " machine-name) {:type ::unknown-machine})))
     (dissoc attachment :inline)))
 
+(defn- sensitive-keys
+  "Stored keys of sensitive attributes: top-level ones, and `:field/attr` for those of
+  machine instances (ADR 0019)."
+  [definition resolved]
+  (set (concat (for [[k {:keys [sensitive]}] (:attributes definition) :when sensitive] k)
+               (for [[field machine] resolved
+                     [k {:keys [sensitive]}] (:attributes machine)
+                     :when sensitive]
+                 (keyword (name field) (name k))))))
+
 (defn compile-type
   "Compiles an entity type `definition` against the named `machines` (name → machine
   definition). Returns a map with the definition, the resolved `:machines` (field →
-  machine definition) and `:schema`, the Malli schema of the nested form."
+  machine definition), `:sensitive` (stored keys kept in the vault) and `:schema`, the
+  Malli schema of the nested form."
   [definition machines]
   (let [resolved (update-vals (:machines definition) #(attachment-machine % machines))
         schema (m/schema
@@ -71,6 +82,7 @@
                 {:registry registry})]
     {:definition definition
      :machines resolved
+     :sensitive (sensitive-keys definition resolved)
      :schema schema
      :decode (m/decoder schema json-transformer)
      :explain (m/explainer schema)}))

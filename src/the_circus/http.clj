@@ -44,6 +44,8 @@
    ::writer/guard-failed 409
    ::writer/non-conforming 409
    ::writer/stale-dry-run 409
+   ::writer/erased 409
+   ::writer/reason-required 428
    ::transform/invalid 422
    ::writer/breaking-not-acknowledged 428
    ::writer/not-implemented 501
@@ -168,8 +170,8 @@
   [{:keys [node registry]} type-name]
   (let [c (compiled registry type-name)]
     (json-response 200 (for [row (resolve/rows node c {} {})
-                             :let [{:keys [id entity]} (ops/->entity c row)
-                                   problems (compile/problems c entity)]
+                             :let [{:keys [id entity circus]} (ops/->entity c row)
+                                   problems (when-not (:erased circus) (compile/problems c entity))]
                              :when problems]
                          {:id id :problems problems}))))
 
@@ -313,6 +315,7 @@
       ["/e/:type/:id" {:get #(read-entity deps % (get-in % [p :type]) (get-in % [p :id]))
                        :patch #(write deps % :update (get-in % [p :type]) :id (get-in % [p :id]))}]
       ["/e/:type/:id/history" {:get #(history deps % (get-in % [p :type]) (get-in % [p :id]))}]
+      ["/e/:type/:id/erase" {:post #(write deps % :erase (get-in % [p :type]) :id (get-in % [p :id]))}]
       ["/e/:type/:id/repair" {:post #(write deps % :repair (get-in % [p :type]) :id (get-in % [p :id]))}]
       ["/e/:type/:id/t/:field/:transition"
        {:post #(transition-route deps (get-in % [p :type]) (get-in % [p :id]) (p %) %)}]])))

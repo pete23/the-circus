@@ -54,6 +54,9 @@
                          ["type" "id" "field" "transition"])}
    {:name "repair" :description "Fix an entity a breaking change left invalid (see non_conforming)."
     :inputSchema (schema {:type s :id s :body o} ["type" "id" "body"])}
+   {:name "erase"
+    :description "Erase an entity's sensitive attributes from all of its history. Needs a reason."
+    :inputSchema (schema {:type s :id s :reason s} ["type" "id" "reason"])}
    {:name "batch"
     :description "Several operations, all or nothing. Declare $id on a create; refer to \"$name\"."
     :inputSchema (schema {:ops {:type "array" :items o} :dry_run {:type "boolean"}} ["ops"])}
@@ -111,6 +114,7 @@
                                    :field (kw (:field args)) :transition (kw (:transition args))
                                    :body (or (:body args) {})}))
       "repair" (render (write {:type (:type args) :op :repair :id (:id args) :body (:body args)}))
+      "erase" (render (write {:type (:type args) :op :erase :id (:id args)}))
       "batch" (mapv render (writer/write-batch!
                             writer
                             {:ops (for [op (:ops args)]
@@ -135,8 +139,8 @@
                                                          :breaking? true :body body})))
       "non_conforming" (let [c (compiled registry (:type args))]
                          (for [row (resolve/rows node c {} {})
-                               :let [{:keys [id entity]} (ops/->entity c row)
-                                     problems (compile/problems c entity)]
+                               :let [{:keys [id entity circus]} (ops/->entity c row)
+                                     problems (when-not (:erased circus) (compile/problems c entity))]
                                :when problems]
                            {:id id :problems problems}))
       (throw (ex-info (str "no tool " tool) {:type ::unknown-tool})))))
